@@ -58,7 +58,9 @@ The routine:
 3. `kubectl apply -f secrets.fleet.yaml`.
 4. Restart only the consumers that need it: the four file-backed MCP charts are HOT (no
    restart, section 1.1); `k8s-mcp`, `sqlhandler`, and the `mm-rag` deployment need a
-   rollout restart; the gateway picks up its by-ref keys only on restart (section 4.1).
+   rollout restart; the gateway picks up its by-ref keys only on restart (section 4.1); the
+   SeaweedFS S3 gateway AND the MCP deployment need a rollout restart, and the identity plus
+   the MCP's copy of it move together (section 6).
 
 Zero-downtime note: the generated file carries only the NEW key; to overlap, temporarily
 set the key to `<new>,<old>` before applying (every consumer that supports lists splits
@@ -66,7 +68,7 @@ on commas), move clients, then re-apply the generated file to drop the old key.
 
 ### What the default run rotates, per app
 
-The file carries 16 Secrets; the default run re-mints 8 keys. Everything else is
+The file carries 15 Secrets; the default run re-mints 8 keys. Everything else is
 carried unchanged so the apply stays a no-op for it.
 
 | App | Rotated by the DEFAULT run | Carried unchanged (needs a flag or never) |
@@ -75,6 +77,7 @@ carried unchanged so the apply stays a no-op for it.
 | RAG (`mm-rag`) | `rag-mcp-apikey/api-keys`, `rag-platform-keys/RAG_API_KEY` | `MEDIA_TOKEN_SECRET` (invalidates signed media URLs), `rag-model-keys/*` (provider keys + S3, external) |
 | SQL (`sqlhandler`) | `sqlhandler-apikey/api-keys` | `fabric-credentials/*`, `iceberg-credentials/*` (must match the external systems) |
 | PCAI LLM Gateway (`pcai-llm`) | **nothing** | `admin-api-keys` (`--gateway-admin`), `password` (`--postgres`), `master-key` (`--rotate-master-keys --yes`), `database-url` (external) |
+| Object storage (`seaweedfs`) | **nothing** | `seaweedfs-s3-identity/seaweedfs_s3_config` - one JSON document holding every S3 identity; restart plus a client cutover (section 6). `seaweedfs-mcp-s3/accessKey`+`secretKey` - the MCP server's copy of that credential (external, moved with it; section 6.3) |
 
 So a bare `python3 fleet_secrets.py` never touches the gateway or
 Postgres. `ezapp-deploy` is not in this file at all - that deployment belongs to
@@ -129,6 +132,8 @@ a credential that something else holds should have its own lifecycle.
 | `pcai-llm-gateway-secrets` | `pcai-llm` | `master-key` | env `PCAI_LLM_SECRETS_MASTER_KEY` | **never** (destroys stored credentials, by design) |
 | `pcai-llm-gateway-pg-auth` | `pcai-llm` | `password` | env `PCAI_LLM_DB_PASSWORD` (gateway) and `POSTGRES_PASSWORD` (PG StatefulSet) | DB first, then Secret, then restart (see section 5) |
 | `pcai-llm-gateway-db` | `pcai-llm` | `database-url` | env `PCAI_LLM_DATABASE_URL` (external-DB mode only; ignored while embedded) | DB first, then Secret, then restart |
+| `seaweedfs-s3-identity` | `seaweedfs` | `seaweedfs_s3_config` (JSON: `identities[] -> {name, credentials[], actions[]}`) | mounted file `/etc/sw/seaweedfs_s3_config`, read by `weed s3 -config=` at startup | restart + client cutover (section 6) |
+| `seaweedfs-mcp-s3` | `seaweedfs` | `accessKey`, `secretKey` | env `S3_ACCESS_KEY` / `S3_SECRET_KEY` on the MCP deployment (`mcp.yaml:99-108`) | restart; must move WITH the identity (section 6.3) |
 
 Hot means: no pod restart - an ADDED and a REMOVED key both take effect on the next
 request once kubelet syncs the mounted file. Two mechanisms exist: the MCP key file
@@ -719,7 +724,114 @@ The upstream database is not owned by this chart; rotate there first.
 
 ---
 
-## 6. Verification checklist
+## 6. SeaweedFS (`seaweedfs` namespace)
+
+The store carries five credentials and they do not share an owner. Two are Secrets this file
+owns; the rest are rendered by Helm, and pre-creating a chart-rendered Secret collides on
+ownership metadata - so those are rotated by patching the Secret Helm already created.
+
+| Credential | Secret / data key | Owner | Rotates |
+|---|---|---|---|
+| S3 identity (`identities[]` JSON: one access key + secret per identity) | `seaweedfs-s3-identity` / `seaweedfs_s3_config` | **this file** - the site points `s3.existingConfigSecret` at it (`SeaweedFS/helm/local/values.g2.yaml:347`) and the chart never creates, owns or deletes it | restart + client cutover (6.1) |
+| The MCP server's own S3 credentials | `seaweedfs-mcp-s3` / `accessKey`, `secretKey` | **this file** - `mcp.s3.existingSecret` (`values.g2.yaml:441`); the chart cannot read the discrete keys out of the identity JSON | restart - env `S3_ACCESS_KEY`/`S3_SECRET_KEY`; it is a COPY of the identity, moved with it (6.3) |
+| Filer-gate admin key (break-glass in `oidc` mode) | `seaweedfs-filer-gate` / `admin-key` | Helm (`SeaweedFS/helm/templates/filer-gate.yaml:23-33`; `lookup()` keeps it stable) | **hot** - `GATE_ADMIN_KEY_FILE`, re-read per request (`filer-gate.yaml:98-99`) |
+| MCP bearer keys | `seaweedfs-mcp` / `api-keys` | Helm (`SeaweedFS/helm/templates/mcp.yaml:16-24`) | **hot** - `MCP_API_KEYS_FILE` plus env `MCP_API_KEYS` (`mcp.yaml:84-90`); rendered because `mcp.enabled: true` in this profile |
+| IAM/STS document | `s3.iam.existingSecret` / `iam.json` | off (`s3.iam.enabled: false`) | n/a |
+
+### 6.1 The S3 identity - restart, then a cutover for every client
+
+The gateway takes the identity as `-config=/etc/sw/seaweedfs_s3_config` at startup
+(`SeaweedFS/helm/templates/s3.yaml:84`) out of the mounted Secret (`:129`), and the
+Deployment carries no config-checksum annotation. So the mount is NOT enough here, unlike
+the hot tier: editing the Secret updates the file, and the running process keeps the old
+identity until it is rolled.
+
+Every client holding the old key breaks when the new pod serves traffic, and so does every
+presigned URL signed before the restart. Prefer the overlap form:
+
+1. Read the current document out, add a SECOND identity to `identities[]` (new `accessKey`
+   and `secretKey`, same `actions`), and apply it - the old credential keeps working:
+
+   ```bash
+   kubectl -n seaweedfs get secret seaweedfs-s3-identity \
+     -o jsonpath='{.data.seaweedfs_s3_config}' | base64 -d > s3-config.json
+   # edit s3-config.json: append the new identity
+   kubectl -n seaweedfs create secret generic seaweedfs-s3-identity \
+     --from-file=seaweedfs_s3_config=./s3-config.json \
+     --dry-run=client -o yaml | kubectl apply -f -
+   kubectl -n seaweedfs rollout restart deployment/seaweedfs-s3
+   kubectl -n seaweedfs rollout status deployment/seaweedfs-s3
+   ```
+
+2. Move the clients to the new key: every app pointed at the S3 endpoint, AND the MCP
+   server, which keeps its own copy of the credential in `seaweedfs-mcp-s3` - patch that
+   pair and roll the MCP deployment in this same window (6.3). If the backup CronJob is ever
+   enabled it carries its own copy too (`backup.source.existingSecret`).
+3. Drop the old identity from `identities[]`, apply, and roll the gateway again.
+
+A short outage instead of the overlap: replace the single identity, apply, restart, and move
+every client in the same window.
+
+**Never let the generator's DEFAULT run write this Secret.** `seaweedfs_s3_config` is a JSON
+document, not entropy: the tool emits `<FILL:seaweedfs_s3_config>` for it exactly like the
+other external credentials, and applying that placeholder would replace the live identity
+with a literal string. Run `--from-cluster` (it carries the live value, so the diff is a
+no-op) or paste the current document in first - the first run after adding this app to
+`registry.yaml` must be `--from-cluster` for that reason.
+
+### 6.2 The filer-gate admin key - hot, but owned by Helm
+
+`filerGate.auth.existingSecret` is empty in this profile, so Helm renders the Secret and
+`lookup()` keeps the generated key stable across upgrades - but it will not preserve a key
+you edit into a chart-managed Secret. Patch it, then read it back for the operators who need
+it:
+
+```bash
+kubectl -n seaweedfs create secret generic seaweedfs-filer-gate \
+  --from-literal=admin-key="$(openssl rand -hex 20)" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n seaweedfs get secret seaweedfs-filer-gate \
+  -o jsonpath='{.data.admin-key}' | base64 -d; echo
+```
+
+No restart: the gate reads `GATE_ADMIN_KEY_FILE` per request, so the new key is live once
+kubelet syncs the mount (~60 s), and a browser still holding the old basic-auth key gets
+`401`. In `oidc` mode this key is break-glass only - SSO users are unaffected. To take the
+Secret out of Helm's hands (so an upgrade cannot rewrite it), set
+`filerGate.auth.existingSecret` to a name you own; it then becomes a `registry.yaml`
+`extra_secrets` candidate exactly like the S3 identity.
+
+### 6.3 The MCP server's S3 credentials - a COPY of the identity, moved with it
+
+`mcp.enabled: true` in this profile, so the MCP server now authenticates to the gateway with
+its own Secret: `seaweedfs-mcp-s3` (`accessKey`, `secretKey`), injected as `S3_ACCESS_KEY`
+and `S3_SECRET_KEY` (`SeaweedFS/helm/templates/mcp.yaml:99-108`). The chart cannot derive
+those from the identity JSON, which is why the site names the Secret explicitly
+(`mcp.s3.existingSecret`, `values.g2.yaml:441`) - and why the pair has to be a credential
+that exists in `identities[]`.
+
+Consequences:
+
+- **Rotating the S3 identity does not rotate this copy.** It is a second client: update it
+  in the same window (6.1 step 2) and roll the MCP deployment, or the MCP server keeps
+  authenticating with a key you just retired.
+- **Rotating this pair alone** is a cutover of the MCP server only: patch the Secret, roll the
+  deployment, confirm one tool call. The gateway is unaffected while the pair is still in the
+  identity JSON - remove it there too if you want the old credential retired.
+- **Both keys are external.** The generator emits `<FILL:accessKey>` / `<FILL:secretKey>`
+  and never mints them: a minted pair authenticates against nothing. `--from-cluster`
+  carries the live pair, and `registry.yaml` marks the entry `external: true` for exactly
+  this reason.
+
+```bash
+kubectl -n seaweedfs rollout restart deployment/seaweedfs-mcp
+kubectl -n seaweedfs rollout status deployment/seaweedfs-mcp
+kubectl -n seaweedfs logs deploy/seaweedfs-mcp --tail=20   # no 401 / SignatureDoesNotMatch
+```
+
+---
+
+## 7. Verification checklist
 
 Run after every rotation in this document:
 
@@ -765,3 +877,10 @@ Per-rotation extras:
 - [ ] **master-key (compromise only):** every panel-stored credential re-saved and
       verified with a real upstream call; by-ref Secret credentials unaffected
       (`deployment.yaml:576-595`).
+- [ ] **SeaweedFS (restart + cutover):** `kubectl -n seaweedfs rollout status
+      deployment/seaweedfs-s3` completes; one real S3 call with the NEW key succeeds while
+      the OLD key fails with `SignatureDoesNotMatch`; presigned URLs minted before the
+      restart are expected to be dead (`SeaweedFS/documentation/CLIENTS.md:299`).
+- [ ] **SeaweedFS MCP S3 pair:** after rotating `seaweedfs-mcp-s3`, the MCP pod rolled and one
+      tool call that touches the store succeeds; no `SignatureDoesNotMatch` in
+      `kubectl -n seaweedfs logs deploy/seaweedfs-mcp`.

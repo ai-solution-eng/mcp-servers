@@ -80,6 +80,14 @@ ROTATION_DEFAULT: dict[tuple[str, str], str] = {
     # then here, then a gateway restart - reverse it and the gateway cannot
     # authenticate. Rotating is allowed; doing it blind is not.
     ("PCAI_LLM", "pcai-llm-gateway-pg-auth"): ROTATION_COORDINATED,
+    # SeaweedFS's S3 identity IS a mounted file, but the mount alone does not
+    # deliver the rotation: "weed s3" reads -config=/etc/sw/seaweedfs_s3_config
+    # once at startup and the Deployment carries no config-checksum annotation,
+    # so a Secret edit never reaches the running process -> restart. It is also
+    # a CUTOVER: every client holding the old key and every presigned URL signed
+    # before the restart breaks at the same moment, so stage a second identity
+    # in identities[] first (SeaweedFS documentation/OPERATIONS.md section 5).
+    ("SeaweedFS", "seaweedfs-s3-identity"): ROTATION_RESTART,
 }
 
 
@@ -447,6 +455,21 @@ ROTATION_NOTE = {
     ROTATION_COORDINATED: "must be changed in the backing system FIRST (see ROTATION.md), then here",
 }
 
+#: Where the sentence for a class would be WRONG about the mechanism, override it.
+#: SeaweedFS's S3 identity is mounted as a file, so it reads like the hot tier -
+#: but "weed s3" parses -config once at startup, so the rotation still costs a
+#: restart, and every client holding the old key breaks at the cutover.
+ROTATION_NOTE_OVERRIDE: dict[tuple[str, str], str] = {
+    ("SeaweedFS", "seaweedfs-s3-identity"): (
+        "mounted as a file but read once at startup - rotating it needs a gateway rollout "
+        "restart AND a client cutover (see ROTATION.md section 6)"
+    ),
+    ("SeaweedFS", "seaweedfs-mcp-s3"): (
+        "env-injected - rotating it needs an MCP pod restart, and the pair must MATCH the "
+        "identity in seaweedfs-s3-identity: rotate both together (see ROTATION.md section 6)"
+    ),
+}
+
 
 #: Apps this operator does not own: never rotated by the default tiers.
 NOT_OWNED = frozenset({"ezapp-deploy"})
@@ -510,13 +533,14 @@ def render(
                 lines.append(f"#   key {key} <- {where[0]}")
             # One rotation line per Secret unless the keys genuinely differ: a
             # ten-key Secret repeating the same sentence ten times buries it.
+            note = ROTATION_NOTE_OVERRIDE.get((ref.app, ref.name))
             if len(classes) == 1:
                 klass = next(iter(classes))
-                lines.append(f"#   rotation: {klass} - {ROTATION_NOTE[klass]}")
+                lines.append(f"#   rotation: {klass} - {note or ROTATION_NOTE[klass]}")
             elif classes:
                 for key in sorted(ref.keys):
                     klass = rotation_class(ref.app, ref.name, key, ref.rotation)
-                    lines.append(f"#   rotation: {key} -> {klass} - {ROTATION_NOTE[klass]}")
+                    lines.append(f"#   rotation: {key} -> {klass} - {note or ROTATION_NOTE[klass]}")
             meta = LIVE_META.get((ns, ref.name)) or {}
             lines += [
                 "apiVersion: v1",
@@ -615,7 +639,13 @@ def cmd_naming(registry: dict) -> int:
         for extra in app.get("extra_secrets") or []:
             site_refs.setdefault(
                 (ns, extra["name"]),
-                SecretRef(ns, extra["name"], app=app["name"], values_file="registry extra_secrets"),
+                SecretRef(
+                    ns,
+                    extra["name"],
+                    app=app["name"],
+                    values_file="registry extra_secrets",
+                    external=bool(extra.get("external")),
+                ),
             )
             for key in extra.get("keys") or []:
                 site_refs[(ns, extra["name"])].keys.setdefault(str(key), []).append("extra")
@@ -682,8 +712,23 @@ def main(argv: list[str] | None = None) -> int:
         for extra in app.get("extra_secrets") or []:
             ref = refs.setdefault(
                 (ns, extra["name"]),
-                SecretRef(ns, extra["name"], app=app["name"], values_file="registry extra_secrets"),
+                SecretRef(
+                    ns,
+                    extra["name"],
+                    app=app["name"],
+                    values_file="registry extra_secrets",
+                    # 'external: true' in registry.yaml: every key must MATCH a
+                    # system that already exists (S3 credentials, app
+                    # registrations), so they render as <FILL:...> and are never
+                    # minted - a minted one would authenticate against nothing.
+                    external=bool(extra.get("external")),
+                ),
             )
+            if extra.get("external"):
+                # The Secret may already have been collected from a values file
+                # (mcp.s3.existingSecret names it), so the flag has to be applied
+                # to the EXISTING ref - setdefault alone would leave it minting.
+                ref.external = True
             for key in extra.get("keys") or []:
                 ref.keys.setdefault(str(key), []).append("registry extra_secrets")
         for ref in refs.values():

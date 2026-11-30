@@ -67,3 +67,30 @@ apps:
     namespace: pcai-llm
     values: [PCAI_LLM/helm/values.yaml]
     site_values: [PCAI_LLM/helm/local/values.g2.yaml]
+
+  # ── Object storage ─────────────────────────────────────────────────────────
+  - name: SeaweedFS
+    chart: SeaweedFS/helm
+    namespace: seaweedfs
+    values: [SeaweedFS/helm/values.yaml]
+    site_values: [SeaweedFS/helm/local/values.g2.yaml]
+    # The chart renders NO Secret for the S3 identity: the site points
+    # s3.existingConfigSecret at this operator-owned Secret (values.g2.yaml:347)
+    # and the chart never creates, owns or deletes it - so nothing pre-creates it
+    # but this tool. The gate and MCP bearer-key Secrets are the opposite case:
+    # Helm renders them (lookup() keeps them stable), and pre-creating a
+    # chart-rendered Secret collides on ownership metadata, so they are
+    # deliberately NOT listed here. Rotating those is a kubectl patch against the
+    # chart's own Secret - see ROTATION.md section 6.
+    extra_secrets:
+      - name: seaweedfs-s3-identity
+        keys: [seaweedfs_s3_config]
+      # mcp.enabled is true in the site profile, and mcp.s3.existingSecret names
+      # this Secret because the chart cannot pull the discrete accessKey/secretKey
+      # out of the identity JSON (values.g2.yaml:441; DEPLOYMENT.md section 2).
+      # Both keys must MATCH the identity above -> external: true keeps them
+      # <FILL:...> and lets --from-cluster carry the live pair instead of minting
+      # a credential that authenticates against nothing.
+      - name: seaweedfs-mcp-s3
+        keys: [accessKey, secretKey]
+        external: true

@@ -82,6 +82,7 @@ rbac:
   extraResourceGroups:
     - serving.kserve.io
     - genai.hpe.com
+    - serving.knative.dev
 
 # ============================================================================
 # Namespace Governance

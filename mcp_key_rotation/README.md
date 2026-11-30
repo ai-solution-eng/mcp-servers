@@ -178,3 +178,8 @@ under `extra_secrets`:
     - name: my-mcp-apikey
       keys: [api-keys]
 ```
+
+Add `external: true` to an `extra_secrets` entry whose keys must MATCH a system that
+already exists (S3 credentials, an app registration). Every key then renders as
+`<FILL:...>` instead of being minted, and `--from-cluster` carries the live values -
+a minted one would authenticate against nothing.

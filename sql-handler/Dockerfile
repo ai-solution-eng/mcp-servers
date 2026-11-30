@@ -6,7 +6,7 @@
 #   docker build --build-arg BASE_IMAGE=ghcr.io/astral-sh/uv@sha256:<digest> .
 # The default stays on the tag so a fresh clone builds without ceremony.
 # (Kept on python3.14-trixie: the dev venv and the whole test suite run 3.14.)
-ARG BASE_IMAGE=ghcr.io/astral-sh/uv:python3.14-trixie-slim
+ARG BASE_IMAGE=ghcr.io/astral-sh/uv:python3.14-trixie-slim@sha256:da0f1f04404173d7d2fa158112e09624d5a80262efa86c89882b68389dfd44eb
 FROM ${BASE_IMAGE}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

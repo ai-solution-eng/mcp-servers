@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.14.10-slim-trixie@sha256:22eafb370920ad8b429e0aec3fff433e0669968519f5d60469d83729c138b28b
 
 # Pinned for reproducible builds; verify the official sha256 before install.
 ARG KUBECTL_VERSION=v1.37.0
