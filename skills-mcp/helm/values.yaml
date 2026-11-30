@@ -46,9 +46,9 @@ skills:
   sourceRef: "main"
   # 14400 = 4 h. 0 disables the timer (the manual refresh endpoint still works).
   refreshIntervalS: 14400
-  # Working copy. An emptyDir: a restart re-seeds from the bundled snapshot, so
-  # a refresh does not survive a restart. Fine for the demo, and it keeps the
-  # pod permission-free (no PVC, no RBAC).
+  # Working copy, on the persistence volume below: a refresh SURVIVES a restart.
+  # With persistence.enabled=false this becomes an emptyDir and a restart
+  # re-seeds from the bundled snapshot.
   root: /data
   # The snapshot baked into the image at build time.
   bundledRoot: /opt/skills-bundled
