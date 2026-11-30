@@ -6,8 +6,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: {{ .Values.deployment.appName }}
-    hpe-ezua/app: {{ .Values.deployment.appName }}
-    hpe-ezua/type: vendor-service
+    {{- include "hpe-ezua.labels" . | nindent 4 }}
 spec:
   gateways:
     - {{ .Values.ezua.virtualService.istioGateway }}

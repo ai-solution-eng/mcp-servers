@@ -5,6 +5,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: {{ .Values.deployment.appName }}
+    {{- include "hpe-ezua.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.service.type }}
   selector:
