@@ -19,8 +19,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: {{ .Values.deployment.appName }}
-    "hpe-ezua/app": {{ .Chart.Name }}
-    "hpe-ezua/type": vendor-service
+    {{- include "hpe-ezua.labels" . | nindent 4 }}
 spec:
   podSelector:
     matchLabels:

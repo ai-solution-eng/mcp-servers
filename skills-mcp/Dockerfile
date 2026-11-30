@@ -48,8 +48,8 @@ RUN mkdir -p /opt/skills-bundled \
 # while the installed console script crash-looped.
 RUN cd /tmp && python -c "from skills_mcp import server; import mcp_auth; from importlib.metadata import version; print('skills-mcp', version('skills-mcp'), 'imports clean')"
 
-# Non-root by design; the only writable path at runtime is /data (an emptyDir
-# in the chart), never the image. chmod neutralizes files that land mode-0600
+# Non-root by design; the only writable path at runtime is /data (a volume
+# from the chart), never the image. chmod neutralizes files that land mode-0600
 # on the build host.
 RUN chmod -R a+rX /app /opt/skills-bundled
 
