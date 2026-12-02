@@ -36,7 +36,7 @@ deployment:
 # pullPolicy stays Always on purpose (mutable-tag history — see helm/values.yaml).
 image:
   repository: ghcr.io/ai-solution-eng/prometheus-mcp
-  tag: v0.8.3
+  tag: v0.9.2
   pullPolicy: Always
 
 imagePullSecrets: []   # only needed if the GHCR package stays PRIVATE

@@ -25,6 +25,11 @@ Endpoints (all JSON unless noted):
                            GPU nodes auto-detected, override with the
                            PROM_UI_NODE_FILTER regex ('all' = every node)
                            — fails soft per metric family
+  GET  /api/storage     -> node-local storage pools (node-exporter mounted
+                           filesystems, deduped per DEVICE) + persistent-volume
+                           usage (kubelet volume stats / PV capacity), for
+                           EVERY node regardless of the nodes-tab filter —
+                           fails soft per query family
   GET  /api/alerts      -> {"alerts": [...], "n_total", "n_shown", "counts"}
   GET  /api/rules       -> {"groups": [...], "n_total"} (state/search filters)
   POST /api/query       -> instant query  {"query", "time"?, "offset"?, "limit"?}
@@ -346,6 +351,21 @@ _NODES_QUERIES = (
         ),
     ),
     ("pods", 'count by (node) (kube_pod_info{node!=""})'),
+    # cAdvisor liveness per node. A dead /metrics/cadvisor target (G2: scs04,
+    # 398 of 741 pods) removes EVERY container_* series for that node, so the
+    # CPU/memory columns read as a blank cell — and any per-container alert on
+    # that node silently cannot fire. up{} carries the node label on this stack.
+    ("cadvisor_up", 'up{job="kubelet", metrics_path="/metrics/cadvisor"}'),
+    # Host memory from node-exporter: the fallback when cAdvisor cannot report
+    # container working set (same internal_ip join as the storage queries).
+    (
+        "used_mem_c",
+        (
+            "(node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)"
+            " * on(instance) group_left(node) label_replace(max by (node, internal_ip) (kube_node_info),"
+            ' "instance", "$1:9100", "internal_ip", "(.*)")'
+        ),
+    ),
 )
 
 # Which nodes the Nodes tab shows by default. The GPU nodes are the ones
@@ -354,6 +374,135 @@ _NODES_QUERIES = (
 # PROM_UI_NODE_FILTER regex > detected GPU nodes > every node.
 _NODES_FILTER_QUERY = 'kube_node_status_allocatable{resource="nvidia_com_gpu"}'
 _DEFAULT_NODE_FILTER = "all"
+
+# ---------------------------------------------------------------------------
+# Storage (/api/storage): node-local mounted pools + persistent-volume usage
+# ---------------------------------------------------------------------------
+# node-exporter's filesystem collector is the ONLY storage source this stack
+# scrapes — there is no LVM, ZFS, CSI or vendor capacity metric (node_exporter
+# has no LVM collector at all, and the zfs collector is enabled-but-failing on
+# G2). So a "pool" here means a MOUNTED filesystem: the LVM logical volumes and
+# partitions the node actually serves. Volume-group free extents, thin-pool
+# free space and unmounted LVs stay invisible until a textfile-collector script
+# publishes them — the payload says so rather than pretending otherwise.
+_STORAGE_FSTYPES = (
+    'fstype!~"tmpfs|overlay|squashfs|nsfs|proc|sysfs|devtmpfs|ramfs|cgroup|cgroup2'
+    "|autofs|binfmt_misc|debugfs|tracefs|securityfs|pstore|configfs|fusectl|mqueue"
+    '|hugetlbfs|devpts|efivarfs"'
+)
+# Bind-mount noise only — the real dedupe is by DEVICE in _storage_pools():
+# the kubelet bind-mounts the same LV under /run/nvidia/driver/*, /etc/* and
+# every pod's /var/lib/kubelet/pods/*, so the raw series over-count it ~4-7x.
+_STORAGE_MOUNTS = 'mountpoint!~"/run/.*|/etc/.*|/dev/.*|/var/lib/kubelet/pods/.*"'
+# A: join node-exporter to the CANONICAL k8s node name through kube_node_info's
+# internal_ip. node-exporter's own nodename label is the kernel hostname, which
+# can lag a node rename (pcai-se-ai-cluster is pcai-se-ez-master03 in the API),
+# so it is the fallback, never the primary key. max by() first: an HA
+# kube-state-metrics scrapes twice per node and would break group_left.
+_STORAGE_NODE_JOIN = (
+    'label_replace(max by (node, internal_ip) (kube_node_info), "instance", "$1:9100", "internal_ip", "(.*)")'
+)
+
+
+def _storage_fs_query(metric: str, node_label: str, join: str) -> str:
+    """One mounted-filesystem query grouped by (node label, device, mountpoint)."""
+    return (
+        f"max by ({node_label}, device, mountpoint) ("
+        f"{metric}{{{_STORAGE_FSTYPES}, {_STORAGE_MOUNTS}}}"
+        f" * on(instance) group_left({node_label}) {join})"
+    )
+
+
+_STORAGE_QUERIES = (
+    ("fs_size_a", _storage_fs_query("node_filesystem_size_bytes", "node", _STORAGE_NODE_JOIN)),
+    ("fs_avail_a", _storage_fs_query("node_filesystem_avail_bytes", "node", _STORAGE_NODE_JOIN)),
+    ("fs_size_b", _storage_fs_query("node_filesystem_size_bytes", "nodename", "node_uname_info")),
+    ("fs_avail_b", _storage_fs_query("node_filesystem_avail_bytes", "nodename", "node_uname_info")),
+)
+
+# Persistent volumes: kubelet stats -> PVC -> PV -> CSI volume handle.
+#
+# The kubelet reports a SHARED volume's statfs once per MOUNT (and once per
+# node when the PVC is mounted on several), so a naive sum over
+# kubelet_volume_stats_* counts one filesystem many times: on G2 49
+# models-pvc PVs are ONE 5 TiB VastData volume, 13 of its mounts report the
+# same 4.33e12 bytes, and summing the raw series inflates used bytes 9.6x
+# (62.6 TB vs 6.53 TB) and provisioned capacity 5x (338 TB vs 68 TB).
+# Every total below therefore dedupes by csi_volume_handle FIRST.
+_PV_METRIC_JOIN = (
+    "kubelet_volume_stats_{metric}"
+    " * on(namespace, persistentvolumeclaim) group_left(volumename, storageclass)"
+    " max by (namespace, persistentvolumeclaim, volumename, storageclass) (kube_persistentvolumeclaim_info)"
+    " * on(volumename) group_left(csi_volume_handle)"
+    " label_replace(max by (persistentvolume, csi_volume_handle) (kube_persistentvolume_info),"
+    ' "volumename", "$1", "persistentvolume", "(.*)")'
+)
+# kube_persistentvolume_capacity_bytes carries no storageclass, so the class
+# label has to ride the join — otherwise sum by (storageclass) collapses the
+# per-class breakdown into one unlabeled row (caught live, 2026-12-01).
+_PV_CAPACITY_JOIN = (
+    "kube_persistentvolume_capacity_bytes"
+    " * on(persistentvolume) group_left(csi_volume_handle, storageclass)"
+    " max by (persistentvolume, csi_volume_handle, storageclass) (kube_persistentvolume_info)"
+)
+
+
+def _pv_deduped(metric: str) -> str:
+    """One volume's usage counted once, however many mounts report it."""
+    return f"sum(max by (csi_volume_handle) ({_PV_METRIC_JOIN.format(metric=metric)}))"
+
+
+_PV_QUERIES = (
+    ("pv_used", _pv_deduped("used_bytes")),
+    ("pv_capacity", _pv_deduped("capacity_bytes")),
+    # Raw per-mount sums: kept as the fallback for clusters without CSI volume
+    # handles, and as the evidence for the "summing mounts would say Nx" note.
+    ("pv_used_raw", "sum(kubelet_volume_stats_used_bytes)"),
+    ("pv_capacity_raw", "sum(kubelet_volume_stats_capacity_bytes)"),
+    (
+        "pv_provisioned",
+        f"sum by (storageclass) (max by (csi_volume_handle, storageclass) ({_PV_CAPACITY_JOIN}))",
+    ),
+    ("pv_class_pvs", "count by (storageclass) (kube_persistentvolume_info)"),
+    ("pv_volumes", "count by (csi_volume_handle, storageclass) (kube_persistentvolume_info)"),
+    ("pv_namespaces", "count(count by (namespace) (kube_persistentvolumeclaim_info))"),
+    ("pv_mounts", "count(kubelet_volume_stats_used_bytes)"),
+    ("pv_top", f"topk(6, max by (csi_volume_handle) ({_PV_METRIC_JOIN.format(metric='used_bytes')}))"),
+    ("pv_top_raw", "topk(8, sum by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes))"),
+)
+
+# Which labels each storage query is keyed by; anything else is a scalar.
+_STORAGE_LABELS: dict[str, tuple[str, ...]] = {
+    "fs_size_a": ("node", "device", "mountpoint"),
+    "fs_avail_a": ("node", "device", "mountpoint"),
+    "fs_size_b": ("nodename", "device", "mountpoint"),
+    "fs_avail_b": ("nodename", "device", "mountpoint"),
+    "pv_provisioned": ("storageclass",),
+    "pv_class_pvs": ("storageclass",),
+    "pv_volumes": ("csi_volume_handle", "storageclass"),
+    "pv_top": ("csi_volume_handle",),
+    "pv_top_raw": ("namespace", "persistentvolumeclaim"),
+}
+
+# Mountpoint -> (display name, preference rank). One device is often mounted at
+# several paths; the LOWEST rank names the pool, so containerd's LV is named by
+# /var/lib/containerd rather than by its /var/lib/docker bind.
+_POOL_MOUNTS: dict[str, tuple[str, int]] = {
+    "/": ("root", 0),
+    "/var/lib/containerd": ("containerd", 1),
+    "/var/lib/kubelet": ("kubelet", 2),
+    "/var/lib/docker": ("docker", 3),
+    "/boot": ("boot", 4),
+    "/boot/efi": ("efi", 5),
+}
+
+
+def _pool_name(device: str, mountpoint: str) -> tuple[str, int]:
+    """(display name, preference rank) for a mounted device."""
+    if mountpoint in _POOL_MOUNTS:
+        return _POOL_MOUNTS[mountpoint]
+    tail = mountpoint.rstrip("/").rsplit("/", 1)[-1]
+    return (tail or device.rsplit("/", 1)[-1] or mountpoint), 10 + mountpoint.count("/")
 
 
 def _node_filter(
@@ -812,6 +961,8 @@ def _nodes_snapshot(
     pods = rows("pods")
     used_cpu_a, used_cpu_b = rows("used_cpu_a"), rows("used_cpu_b")
     used_mem_a, used_mem_b = rows("used_mem_a"), rows("used_mem_b")
+    used_mem_c = rows("used_mem_c")  # node-exporter host memory (cAdvisor gap)
+    cadvisor_up = rows("cadvisor_up")
 
     all_nodes = {
         *(alloc_cpu or {}),
@@ -852,6 +1003,12 @@ def _nodes_snapshot(
         # (B) fills in only where A reported nothing for that node.
         u_cpu = used_cpu_a.get(node, used_cpu_b.get(node))
         u_mem = used_mem_a.get(node, used_mem_b.get(node))
+        # cAdvisor dead on this node -> fall back to node-exporter's host
+        # memory and SAY SO (mem_source), instead of rendering a bare dash
+        # that looks like "no usage" rather than "no telemetry".
+        mem_source = "cadvisor"
+        if u_mem is None and node in used_mem_c:
+            u_mem, mem_source = used_mem_c[node], "node"
         ac, am = alloc_cpu.get(node), alloc_mem.get(node)
         rc, rm = req_cpu.get(node), req_mem.get(node)
         lc, lm = lim_cpu.get(node), lim_mem.get(node)
@@ -868,6 +1025,8 @@ def _nodes_snapshot(
                 "lim_mem": _r(lm),
                 "used_cpu": _r(u_cpu, 2),
                 "used_mem": _r(u_mem),
+                "mem_source": mem_source if u_mem is not None else None,
+                "cadvisor_up": cadvisor_up.get(node),
                 "pods": int(pods[node]) if node in pods else None,
                 "req_cpu_pct": _r(100 * rc / ac, 1) if rc is not None and ac else None,
                 "lim_cpu_pct": _r(100 * lc / ac, 1) if lc is not None and ac else None,
@@ -909,6 +1068,205 @@ def _nodes_snapshot(
         "node_filter_source": filter_source,
         "node_filter": raw_filter if filter_source in ("env", "query") else None,
         "gpu_nodes_detected": sorted(gpu_nodes) if gpu_nodes else None,
+    }
+
+
+def _multi_rows(data: dict, keys: tuple[str, ...]) -> dict[tuple[str, ...], float]:
+    """Instant-vector rows -> {tuple(named label values): float}.
+
+    The multi-label sibling of _label_value_rows (which keeps only the node
+    key): storage rows also carry device/mountpoint, PV rows namespace/PVC.
+    Missing labels become empty strings so an unclassed PV still lands in the
+    (unclassed) bucket instead of vanishing.
+    """
+    out: dict[tuple[str, ...], float] = {}
+    if not isinstance(data, dict):
+        return out
+    for r in data.get("result", []):
+        labels = r.get("metric") or {}
+        key = tuple(str(labels.get(k, "")) for k in keys)
+        # A composite identity with every part empty is a junk row; a
+        # single-key bucket with no label is legitimate (the unclassed PVs).
+        if len(keys) > 1 and not any(key):
+            continue
+        try:
+            value = float(r.get("value", [None, None])[1])
+        except (TypeError, ValueError):
+            continue
+        out.setdefault(key, value)  # first wins — the queries already aggregate
+    return out
+
+
+def _scalar(data) -> float | None:
+    """Instant-vector single-row value (sum/count) -> float, else None."""
+    if not isinstance(data, dict):
+        return None
+    for r in data.get("result", []):
+        try:
+            return float(r.get("value", [None, None])[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _storage_pools(size_rows: dict, avail_rows: dict) -> dict[str, list[dict]]:
+    """(node, device, mountpoint) size/avail rows -> {node: [pool, ...]}.
+
+    One row per DEVICE: the mountpoint only names it. A node whose containerd
+    LV is bind-mounted at four paths is ONE pool, not four — summing the raw
+    series is the classic over-count this dedupe prevents.
+    """
+    best: dict[str, dict[str, dict]] = {}
+    ranks: dict[tuple[str, str], int] = {}
+    for (node, device, mountpoint), size in size_rows.items():
+        if not size or size <= 0:
+            continue
+        name, rank = _pool_name(device, mountpoint)
+        if ranks.get((node, device), 99) <= rank:
+            continue
+        ranks[(node, device)] = rank
+        avail = avail_rows.get((node, device, mountpoint))
+        best.setdefault(node, {})[device] = {
+            "pool": name,
+            "mountpoint": mountpoint,
+            "device": device,
+            "size": size,
+            "avail": avail,
+            "used": None if avail is None else max(size - avail, 0.0),
+        }
+    out: dict[str, list[dict]] = {}
+    for node, by_device in best.items():
+        pools = sorted(by_device.values(), key=lambda p: (ranks[(node, p["device"])], -(p["size"] or 0)))
+        for pool in pools:
+            pool["pct"] = _r(100 * pool["used"] / pool["size"], 1) if pool["used"] is not None else None
+            for field in ("size", "used", "avail"):
+                pool[field] = _r(pool[field])
+        out[node] = pools
+    return out
+
+
+def _storage_snapshot(blocks: dict, gpu_nodes: set[str]) -> dict:
+    """Assemble the /api/storage payload from per-query blocks (fail-soft).
+
+    blocks maps each storage query name to either an error dict or its parsed
+    rows/value. Every section degrades independently: without kube-state-metrics
+    the pools fall back to the node_uname_info join, and without CSI the pv
+    block is null — the panel still renders.
+    """
+
+    def rows(name: str) -> dict:
+        block = blocks.get(name, {})
+        return {} if "error" in block else block.get("rows", {})
+
+    def value(name: str):
+        block = blocks.get(name, {})
+        return None if "error" in block else block.get("value")
+
+    # Prefer the canonical k8s node names; fall back to node-exporter's
+    # nodename only when kube_node_info is absent (a different key space).
+    size_a = rows("fs_size_a")
+    by_node = (
+        _storage_pools(size_a, rows("fs_avail_a")) if size_a else _storage_pools(rows("fs_size_b"), rows("fs_avail_b"))
+    )
+
+    nodes = []
+    for node in sorted(by_node, key=lambda n: (n not in gpu_nodes, n)):
+        pools = by_node[node]
+        sizes = [p["size"] for p in pools if p["size"] is not None]
+        useds = [p["used"] for p in pools if p["used"] is not None]
+        size = sum(sizes) if sizes else None
+        used = sum(useds) if useds else None
+        nodes.append(
+            {
+                "node": node,
+                "hostname": node.split(".", 1)[0],
+                "gpu_node": node in gpu_nodes,
+                "pools": pools,
+                "size": _r(size),
+                "used": _r(used),
+                "avail": _r(size - used) if size is not None and used is not None else None,
+                "pct": _r(100 * used / size, 1) if size and used is not None else None,
+            }
+        )
+
+    sizes = [n["size"] for n in nodes if n["size"] is not None]
+    useds = [n["used"] for n in nodes if n["used"] is not None]
+    total = sum(sizes) if sizes else None
+    used_total = sum(useds) if useds else None
+    summary = {
+        "nodes": len(nodes),
+        "pools": sum(len(n["pools"]) for n in nodes),
+        "size": _r(total),
+        "used": _r(used_total),
+        "avail": _r(total - used_total) if total is not None and used_total is not None else None,
+        "pct": _r(100 * used_total / total, 1) if total and used_total is not None else None,
+    }
+
+    used, capacity = value("pv_used"), value("pv_capacity")
+    deduped = used is not None or capacity is not None
+    if not deduped:
+        # No CSI volume handles on this cluster: the per-mount sums are all
+        # we have, and the payload says so instead of implying a dedupe.
+        used, capacity = value("pv_used_raw"), value("pv_capacity_raw")
+
+    volumes = rows("pv_volumes")  # (handle, storageclass) -> PV count
+    per_handle: dict[str, int] = {}
+    handle_class: dict[str, str] = {}
+    class_volumes: dict[str, set[str]] = {}
+    for (handle, cls), pv_count in volumes.items():
+        per_handle[handle] = per_handle.get(handle, 0) + int(pv_count or 0)
+        handle_class.setdefault(handle, cls or "")
+        class_volumes.setdefault(cls or "", set()).add(handle)
+
+    class_pvs = rows("pv_class_pvs")
+    classes = [
+        {
+            "storageclass": cls or "(unclassed)",
+            "provisioned": _r(cap),
+            "pvs": int(class_pvs.get((cls,), 0) or 0),
+            "volumes": len(class_volumes.get(cls, ())),
+        }
+        for (cls,), cap in sorted(rows("pv_provisioned").items(), key=lambda kv: -(kv[1] or 0))
+    ]
+    provisioned = sum(c["provisioned"] for c in classes if c["provisioned"] is not None) if classes else None
+
+    top = [
+        {
+            "volume": handle.split("-")[1] if handle.count("-") > 1 else handle,
+            "handle": handle,
+            "storageclass": handle_class.get(handle, ""),
+            "pvs": per_handle.get(handle),
+            "used": _r(used_bytes),
+        }
+        for (handle,), used_bytes in sorted(rows("pv_top").items(), key=lambda kv: -(kv[1] or 0))[:6]
+    ]
+    if not deduped:
+        top = [
+            {"volume": f"{ns}/{pvc}", "handle": "", "storageclass": "", "pvs": None, "used": _r(v)}
+            for (ns, pvc), v in sorted(rows("pv_top_raw").items(), key=lambda kv: -(kv[1] or 0))[:8]
+        ]
+
+    pv = {
+        "deduped": deduped,
+        "used": _r(used),
+        "capacity": _r(capacity),
+        "provisioned": _r(provisioned),
+        "pct": _r(100 * used / provisioned, 1) if provisioned and used is not None else None,
+        "used_raw": _r(value("pv_used_raw")),
+        "capacity_raw": _r(value("pv_capacity_raw")),
+        "volumes": len(per_handle) if per_handle else None,
+        "pvs": sum(per_handle.values()) if per_handle else None,
+        "shared_volumes": sum(1 for n in per_handle.values() if n > 1) if per_handle else None,
+        "namespaces": int(value("pv_namespaces")) if value("pv_namespaces") is not None else None,
+        "mounts": int(value("pv_mounts")) if value("pv_mounts") is not None else None,
+        "classes": classes,
+        "top": top,
+    }
+    return {
+        "nodes": nodes,
+        "summary": summary,
+        "pv": pv,
+        "errors": {name: block["error"] for name, block in blocks.items() if "error" in block},
     }
 
 
@@ -1381,6 +1739,52 @@ def build_ui_routes(client, config) -> list[Route]:
         payload["nodes_total"] = payload["summary"].get("nodes", 0)
         return JSONResponse(payload)
 
+    async def storage(_request):
+        """Node-local storage pools + persistent-volume usage (fail-soft).
+
+        Two query families, both instant: node-exporter's mounted filesystems
+        (deduped per DEVICE in the payload — the same LV is bind-mounted at
+        several paths) and the kubelet/PV metrics behind the volume panel.
+        Covers EVERY node, independent of the nodes-tab filter: the storage
+        panel is a cluster roll-up, not a per-selection view.
+        """
+        started = time.perf_counter()
+
+        async def fetch(name_query):
+            name, query = name_query
+            try:
+                return name, {"query": query, "data": await client.instant_query(query)}
+            except Exception as exc:
+                return name, {"error": str(exc), "query": query}
+
+        results = dict(
+            await asyncio.gather(
+                *(fetch(nq) for nq in _STORAGE_QUERIES + _PV_QUERIES),
+                fetch(("gpu_alloc", _NODES_FILTER_QUERY)),
+            )
+        )
+        gpu_alloc = results.pop("gpu_alloc")
+        gpu_nodes = set() if "error" in gpu_alloc else _gpu_nodes_from_allocatable(gpu_alloc["data"])
+
+        blocks = {}
+        for name, block in results.items():
+            if "error" in block:
+                blocks[name] = block
+                continue
+            keys = _STORAGE_LABELS.get(name)
+            blocks[name] = (
+                {"query": block["query"], "rows": _multi_rows(block["data"], keys)}
+                if keys
+                else {"query": block["query"], "value": _scalar(block["data"])}
+            )
+
+        payload = _storage_snapshot(blocks, gpu_nodes)
+        payload["generated_at"] = int(time.time())
+        payload["duration_ms"] = int((time.perf_counter() - started) * 1000)
+        payload["queries"] = {name: query for name, query in _STORAGE_QUERIES + _PV_QUERIES}
+        payload["queries"]["gpu_alloc"] = _NODES_FILTER_QUERY
+        return JSONResponse(payload)
+
     async def alerts(_request):
         try:
             alerts = await client.alerts()
@@ -1580,6 +1984,7 @@ def build_ui_routes(client, config) -> list[Route]:
         Route("/api/gpu", gpu),
         Route("/api/gpu/demand", gpu_demand),
         Route("/api/nodes", nodes),
+        Route("/api/storage", storage),
         Route("/api/alerts", alerts),
         Route("/api/rules", rules),
         Route("/api/query", query, methods=["POST"]),

@@ -480,6 +480,8 @@
   .gbar-val { font-family: var(--mono); font-size: 11px; color: var(--text); min-width: 38px; text-align: right; }
   .gpu-tile-foot { margin-top: 7px; font-size: 10.5px; line-height: 1.7; }
   .gpu-tile-foot .warn { color: var(--red); font-weight: 700; }
+  .gbar.storage > span:first-child { width: 96px; text-transform: none; letter-spacing: 0; }
+  .gbar.storage .gbar-val { min-width: 132px; }
   /* Sortable tables + deployment group banding (a lighter/darker swap when
      the group changes, so rows of one workload/deployment read as a block) */
   th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
@@ -652,6 +654,22 @@
       <div class="panel">
         <h2>All shown nodes <span class="hint">cores · bytes · % of allocatable · pods</span></h2>
         <div id="nodes-table"><div class="loading">loading…</div></div>
+      </div>
+
+      <div class="panel">
+        <h2>Storage <span class="hint">every node, independent of the filter above · mounted pools (node-exporter) · persistent-volume usage (kubelet)</span></h2>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:16px">
+          <div>
+            <div class="hint" style="margin-bottom:6px">Node-local pools <span id="storage-note"></span></div>
+            <div id="storage-node-table"><div class="loading">loading…</div></div>
+          </div>
+          <div>
+            <div class="hint" style="margin-bottom:6px">Persistent volumes <span class="hint">deduped by CSI volume handle · provisioned by storage class</span></div>
+            <div id="storage-pv-summary"><div class="loading">loading…</div></div>
+            <div class="hint" style="margin:10px 0 4px">Largest volumes <span class="hint">a volume shared by many PVCs counts once</span></div>
+            <div id="storage-pv-top"></div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1498,15 +1516,132 @@ function allocBar(label, used, total, opts) {
     '<span class="gbar-val">' + esc(val + rel) + "</span></div>";
 }
 
-function renderNodesAllocation(nodes) {
+// ---- storage: node-local pools + persistent volumes -------------------------
+// A pool is a MOUNTED FILESYSTEM, one row per DEVICE (the server dedupes): the
+// containerd LV is bind-mounted at /var/lib/containerd, /var/lib/docker and
+// /var/lib/kubelet, so summing the raw node_filesystem_* series would count the
+// same 3 TB pool three times. VG free extents are not in Prometheus at all —
+// the tiles and the panel say 'mounted filesystems only' rather than imply it.
+function poolBar(p) {
+  const pct = p.pct == null ? null : Math.max(0, Math.min(100, p.pct));
+  const val = (p.used != null ? fmtBytes(p.used) : "—") + " / " + (p.size != null ? fmtBytes(p.size) : "—") +
+    (p.pct == null ? "" : " (" + p.pct.toFixed(p.pct >= 10 ? 0 : 1) + "%)");
+  return '<div class="gbar storage" title="' + esc(p.device + " → " + p.mountpoint) + '">' +
+    "<span>" + esc(p.pool) + "</span>" +
+    '<div class="hbar-track"><div class="hbar-fill" style="width:' + (pct == null ? 0 : Math.max(pct, 0.75)) + "%;background:" + utilColor(p.pct) + '"></div></div>' +
+    '<span class="gbar-val">' + esc(val) + "</span></div>";
+}
+
+function storageFor(storage, node) {
+  if (!storage || !storage.nodes) return null;
+  const short = String(node).split(".")[0];
+  return storage.nodes.find((n) => n.node === node) || storage.nodes.find((n) => n.hostname === short) || null;
+}
+
+function storageTile(st) {
+  const pools = (st && st.pools) || [];
+  if (!pools.length) return "";
+  return '<div class="gpu-tile">' +
+    '<div class="gpu-tile-head"><b>Storage</b><span class="hint">mounted pools · used / size</span></div>' +
+    pools.map(poolBar).join("") +
+    '<div class="gpu-tile-foot">' +
+    esc((st.used != null ? fmtBytes(st.used) : "—") + " used of " + (st.size != null ? fmtBytes(st.size) : "—") +
+      (st.pct != null ? " (" + st.pct + "%)" : "")) + " · mounted filesystems only" +
+    "</div></div>";
+}
+
+function renderStorage(st) {
+  const table = $("storage-node-table");
+  const pvHost = $("storage-pv-summary");
+  if (!st) {
+    table.innerHTML = '<div class="empty">storage API unreachable</div>';
+    pvHost.innerHTML = '<div class="empty">storage API unreachable</div>';
+    $("storage-pv-top").innerHTML = "";
+    return;
+  }
+  const rows = [];
+  (st.nodes || []).forEach((n) => (n.pools || []).forEach((p) => rows.push({ ...p, node: n.node, hostname: n.hostname, gpu_node: n.gpu_node })));
+  if (!rows.length) {
+    table.innerHTML = '<div class="empty">no filesystem metrics (node-exporter filesystem collector absent?)</div>';
+  } else {
+    renderSortableTable("storage-node-table", [
+      { key: "node", label: "node",
+        render: (r) => "<td>" + esc(r.hostname) + (r.gpu_node ? " <span class='wl-chip'>GPU</span>" : "") + "</td>",
+        sortVal: (r) => r.node },
+      { key: "pool", label: "pool",
+        render: (r) => "<td title='" + esc(r.device) + "'>" + esc(r.pool) + " <span class='hint'>" + esc(r.mountpoint) + "</span></td>",
+        sortVal: (r) => r.pool },
+      { key: "size", label: "size", render: (r) => "<td>" + (r.size != null ? fmtBytes(r.size) : "—") + "</td>", sortVal: (r) => r.size },
+      { key: "used", label: "used", render: (r) => "<td>" + (r.used != null ? fmtBytes(r.used) : "—") + "</td>", sortVal: (r) => r.used },
+      { key: "avail", label: "avail", render: (r) => "<td>" + (r.avail != null ? fmtBytes(r.avail) : "—") + "</td>", sortVal: (r) => r.avail },
+      { key: "pct", label: "used %",
+        render: (r) => "<td style='color:" + utilColor(r.pct) + "'>" + (r.pct != null ? r.pct.toFixed(1) + "%" : "—") + "</td>",
+        sortVal: (r) => r.pct },
+    ], rows, { fallback: (a, b) => String(a.node).localeCompare(String(b.node)) });
+  }
+  const s = st.summary || {};
+  $("storage-note").textContent = s.pools
+    ? "· " + s.nodes + " node(s) · " + s.pools + " pool(s) · " +
+      (s.used != null ? fmtBytes(s.used) : "—") + " used of " + (s.size != null ? fmtBytes(s.size) : "—")
+    : "";
+  const pv = st.pv || {};
+  if (pv.provisioned == null && pv.used == null) {
+    pvHost.innerHTML = '<div class="empty">no persistent-volume metrics (no CSI PVCs, or kubelet/kube-state-metrics absent)</div>';
+    $("storage-pv-top").innerHTML = "";
+    return;
+  }
+  // Every figure here is deduped by CSI volume handle: the kubelet reports a
+  // shared volume's statfs once per mount (and once per node when the PVC is
+  // mounted on several), so a per-PVC sum counts one filesystem many times —
+  // 9.6x on used bytes and 5x on provisioned capacity on G2.
+  const classTotal = (pv.classes || []).reduce((sum, c) => sum + (c.provisioned || 0), 0) || 1;
+  const bar = (label, pct, value, color, title) =>
+    '<div class="gbar storage" title="' + esc(title || "") + '">' +
+    "<span>" + esc(label) + "</span>" +
+    '<div class="hbar-track"><div class="hbar-fill" style="width:' + (pct == null ? 0 : Math.max(Math.min(pct, 100), 0.75)) + "%;background:" + (color || utilColor(pct)) + '"></div></div>' +
+    '<span class="gbar-val">' + esc(value) + "</span></div>";
+  let html = bar("used", pv.pct,
+    (pv.used != null ? fmtBytes(pv.used) : "—") + " / " + (pv.provisioned != null ? fmtBytes(pv.provisioned) : "—"),
+    null, "used of provisioned, both deduped by CSI volume handle");
+  (pv.classes || []).forEach((c) => {
+    html += bar(trunc(c.storageclass, 18), (100 * (c.provisioned || 0)) / classTotal,
+      (c.provisioned != null ? fmtBytes(c.provisioned) : "—") + " · " + c.volumes + " vol",
+      "var(--accent-2)", c.storageclass + ": " + c.pvs + " PV(s) -> " + c.volumes + " volume(s)");
+  });
+  const parts = [];
+  if (pv.volumes != null) parts.push(pv.volumes + " volumes");
+  if (pv.pvs != null) parts.push(pv.pvs + " PVs");
+  if (pv.shared_volumes) parts.push(pv.shared_volumes + " shared by >1 PV");
+  if (pv.mounts != null) parts.push(pv.mounts + " mounts");
+  if (pv.namespaces != null) parts.push(pv.namespaces + " namespaces");
+  let note = parts.length ? "deduped by CSI volume handle: " + parts.join(" · ") + ". " : "";
+  if (!pv.deduped) {
+    note += "No CSI volume handle on this cluster, so these are per-mount sums (they may over-count shared filesystems).";
+  } else if (pv.used_raw != null && pv.used) {
+    note += "Summing mounts instead would report " + fmtBytes(pv.used_raw) + " used (" + (pv.used_raw / pv.used).toFixed(1) + "x).";
+  }
+  html += '<div class="hint" style="margin-top:6px">' + esc(note) + "</div>";
+  pvHost.innerHTML = html;
+  const top = (pv.top || []).map((t) => ({
+    label: t.volume + (t.pvs > 1 ? " · " + t.pvs + " PVs" : ""),
+    value: t.used,
+  }));
+  if (top.length) barList("storage-pv-top", top, { bytes: true });
+  else $("storage-pv-top").innerHTML = '<div class="empty">no mounted volume usage reported</div>';
+}
+
+function renderNodesAllocation(nodes, storage) {
   const host = $("nodes-allocation");
   if (!nodes || !nodes.length) { host.innerHTML = '<div class="empty">no node data (kube-state-metrics / node-exporter absent?)</div>'; return; }
   let html = '<div class="gpu-grid">';
   nodes.forEach((n) => {
     const badge = n.gpu_node ? "<span class='wl-chip' title='GPU node — detected from the nvidia GPU allocatable'>GPU</span> " : "";
+    const cadvisor = n.cadvisor_up === 0
+      ? "<span class='wl-chip' style='color:var(--red)' title='kubelet /metrics/cadvisor is DOWN on this node: per-container CPU/memory series are missing'>cAdvisor down</span> "
+      : "";
     html += '<div class="gpu-domain">' +
       '<div class="gpu-domain-head"><span class="gpu-domain-name">' + esc(n.hostname) + "</span>" +
-      "<span class='hint'>" + (n.pods != null ? n.pods + " pods · " : "") + (n.gpu_node ? "GPU node" : "node") + "</span>" + badge + "</div>" +
+      "<span class='hint'>" + (n.pods != null ? n.pods + " pods · " : "") + (n.gpu_node ? "GPU node" : "node") + "</span>" + cadvisor + badge + "</div>" +
       '<div class="gpu-domain-stats">' +
       (n.alloc_cpu != null ? "allocatable " + (n.alloc_cpu % 1 ? n.alloc_cpu.toFixed(1) : n.alloc_cpu) + " cores" : "allocatable —") +
       (n.alloc_mem != null ? " · " + fmtBytes(n.alloc_mem) : "") +
@@ -1523,7 +1658,12 @@ function renderNodesAllocation(nodes) {
       allocBar("req", n.req_mem, n.alloc_mem, { color: "var(--accent-2)" }) +
       allocBar("lim", n.lim_mem, n.alloc_mem, { color: "var(--yellow)" }) +
       allocBar("used", n.used_mem, n.alloc_mem, {}) +
-      "</div></div></div>";
+      (n.mem_source === "node"
+        ? '<div class="gpu-tile-foot">' + esc("host memory (node-exporter) — cAdvisor reports nothing for this node") + "</div>"
+        : "") +
+      "</div>" +
+      storageTile(storageFor(storage, n.node)) +
+      "</div></div>";
   });
   host.innerHTML = html + "</div>";
 }
@@ -1532,7 +1672,8 @@ function renderNodesTable(nodes) {
   if (!nodes || !nodes.length) { $("nodes-table").innerHTML = '<div class="empty">no nodes match the current filter</div>'; return; }
   renderSortableTable("nodes-table", [
     { key: "node", label: "node",
-      render: (n, ctx) => "<td>" + (ctx.runStart ? "<span class='grp-dot' style='background:" + groupColor(ctx.group) + "'></span>" : "") + esc(n.hostname) + (n.gpu_node ? " <span class='wl-chip'>GPU</span>" : "") + "</td>",
+      render: (n, ctx) => "<td>" + (ctx.runStart ? "<span class='grp-dot' style='background:" + groupColor(ctx.group) + "'></span>" : "") + esc(n.hostname) + (n.gpu_node ? " <span class='wl-chip'>GPU</span>" : "") +
+        (n.cadvisor_up === 0 ? " <span class='wl-chip' style='color:var(--red)' title='kubelet /metrics/cadvisor is DOWN on this node: every per-container CPU/memory series is missing, so the numbers below are host-level or absent, and per-container alerts cannot fire'>cAdvisor down</span>" : "") + "</td>",
       sortVal: (n) => n.node },
     { key: "pods", label: "pods", render: (n) => "<td>" + (n.pods != null ? n.pods : "—") + "</td>", sortVal: (n) => n.pods },
     { key: "alloc_cpu", label: "alloc cores", render: (n) => "<td>" + (n.alloc_cpu != null ? n.alloc_cpu : "—") + "</td>", sortVal: (n) => n.alloc_cpu },
@@ -1548,7 +1689,10 @@ function renderNodesTable(nodes) {
     { key: "lim_mem", label: "mem lim",
       render: (n) => "<td>" + (n.lim_mem != null ? fmtBytes(n.lim_mem) + " <span class='hint'>(" + (n.lim_mem_pct == null ? "—" : n.lim_mem_pct + "%") + ")</span>" : "—") + "</td>", sortVal: (n) => n.lim_mem_pct },
     { key: "used_mem", label: "mem used",
-      render: (n) => "<td style='color:" + utilColor(n.used_mem_pct) + "'>" + (n.used_mem != null ? fmtBytes(n.used_mem) + " <span class='hint'>(" + (n.used_mem_pct == null ? "—" : n.used_mem_pct + "%") + ")</span>" : "—") + "</td>", sortVal: (n) => n.used_mem_pct },
+      render: (n) => "<td style='color:" + utilColor(n.used_mem_pct) + "'>" + (n.used_mem != null
+        ? fmtBytes(n.used_mem) + " <span class='hint'>(" + (n.used_mem_pct == null ? "—" : n.used_mem_pct + "%") + ")</span>" +
+          (n.mem_source === "node" ? " <span class='hint' title='cAdvisor reports nothing for this node — host memory from node-exporter'>host</span>" : "")
+        : "—") + "</td>", sortVal: (n) => n.used_mem_pct },
   ], nodes, {
     // GPU nodes first by default: they are the sizing targets
     fallback: (a, b) => (b.gpu_node - a.gpu_node) || String(a.node).localeCompare(String(b.node)),
@@ -1557,10 +1701,18 @@ function renderNodesTable(nodes) {
 }
 
 async function loadNodesTrends(regex) {
-  const nodesRe = regex ? 'node=~"' + regex.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"' : "";
+  // The selector carries its OWN leading comma: each template keeps a single
+  // ${nodes} slot after the last matcher, so the no-filter case renders
+  // {container!="",image!=""} and the filtered one appends ,node=~"..." —
+  // never a trailing comma, never a matcher inside the by() clause (that
+  // rendered "sum by (nodenode=~...)" and Prometheus answered HTTP 400
+  // "1:17: parse error").
+  const nodesRe = regex ? ',node=~"' + regex.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"' : "";
   const fill = async (id, tmpl, bytes) => {
     try {
-      const q = tmpl.replace("${nodes}", nodesRe);
+      // split/join, not replace(): every ${nodes} slot must be filled (the
+      // old replace() left the selector as a literal ${nodes}).
+      const q = tmpl.split("${nodes}").join(nodesRe);
       const d = await api("/api/query_range", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1574,21 +1726,30 @@ async function loadNodesTrends(regex) {
     }
   };
   await Promise.all([
-    fill("chart-nodes-cpu-trend", 'sum by (node${nodes}) (rate(container_cpu_usage_seconds_total{container!="",image!=""${nodes}}[5m]))', false),
-    fill("chart-nodes-mem-trend", 'sum by (node${nodes}) (container_memory_working_set_bytes{container!="",image!=""${nodes}})', true),
+    fill("chart-nodes-cpu-trend", 'sum by (node) (rate(container_cpu_usage_seconds_total{container!="",image!=""${nodes}}[5m]))', false),
+    fill("chart-nodes-mem-trend", 'sum by (node) (container_memory_working_set_bytes{container!="",image!=""${nodes}})', true),
   ]);
 }
 
 async function loadNodes() {
   const blocks = ["nodes-allocation", "nodes-table", "chart-nodes-cpu-trend", "chart-nodes-mem-trend"];
   const nodeCards = ["nodes-card-count", "nodes-card-cpu", "nodes-card-cpu-req", "nodes-card-cpu-lim", "nodes-card-cpu-used", "nodes-card-mem", "nodes-card-mem-used"];
-  let d;
-  try { d = await api("/api/nodes" + ($("node-filter").value.trim() ? "?filter=" + encodeURIComponent($("node-filter").value.trim()) : "")); }
-  catch (e) {
-    blocks.forEach((id) => { $(id).innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; });
+  // Storage is its own endpoint (EVERY node, independent of the filter) and
+  // fails soft on its own: a cluster without node-exporter storage metrics
+  // must not take the CPU/memory view down with it.
+  const nodesReq = api("/api/nodes" + ($("node-filter").value.trim() ? "?filter=" + encodeURIComponent($("node-filter").value.trim()) : ""));
+  const storageReq = api("/api/storage").catch(() => null);
+  const [nodesRes, st] = await Promise.all([
+    nodesReq.then((v) => ({ ok: true, v })).catch((e) => ({ ok: false, e })),
+    storageReq,
+  ]);
+  renderStorage(st);
+  if (!nodesRes.ok) {
+    blocks.forEach((id) => { $(id).innerHTML = '<div class="empty">' + esc(nodesRes.e.message) + "</div>"; });
     nodeCards.forEach((id) => setCard(id, "?", ""));
     return;
   }
+  const d = nodesRes.v;
   const s = d.summary || {};
   const cores = (v) => (v != null ? (v >= 100 ? Math.round(v) : v) : "—");
   setCard("nodes-card-count", s.nodes ?? "—", s.gpu_nodes ? s.gpu_nodes + " GPU node(s)" : "");
@@ -1598,7 +1759,7 @@ async function loadNodes() {
   setCard("nodes-card-cpu-used", cores(s.used_cpu), s.used_cpu_pct != null ? s.used_cpu_pct + "% of allocatable" : "");
   setCard("nodes-card-mem", s.alloc_mem != null ? fmtBytes(s.alloc_mem) : "—", "");
   setCard("nodes-card-mem-used", s.used_mem != null ? fmtBytes(s.used_mem) : "—", s.used_mem_pct != null ? s.used_mem_pct + "% of allocatable" : "");
-  renderNodesAllocation(d.nodes || []);
+  renderNodesAllocation(d.nodes || [], st);
   renderNodesTable(d.nodes || []);
   const note = $("nodes-note");
   if (d.node_filter_source === "query") {
@@ -1608,6 +1769,11 @@ async function loadNodes() {
   } else {
     note.textContent = "Default selection: GPU nodes (auto-detected from the nvidia GPU allocatable: " +
       (d.gpu_nodes_detected || []).map((n) => n.split(".")[0]).join(", ") + ") — type a node regex (or 'all') above to change";
+  }
+  const cadvisorDown = (d.nodes || []).filter((n) => n.cadvisor_up === 0).map((n) => n.hostname);
+  if (cadvisorDown.length) {
+    note.textContent += " · kubelet /metrics/cadvisor is DOWN on " + cadvisorDown.join(", ") +
+      ": their per-container CPU/memory series are missing (memory falls back to host-level), and per-container alerts on those nodes cannot fire";
   }
   // Trends follow exactly the SHOWN nodes (whatever selected them): a regex
   // of escaped node names, capped — an "all" tab of 100 nodes would build a

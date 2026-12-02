@@ -815,6 +815,30 @@ def test_nodes_env_filter(monkeypatch):
     assert data["node_filter_source"] == "default"
 
 
+def test_nodes_cadvisor_gap_falls_back_to_host_memory():
+    """A dead /metrics/cadvisor must not read as "no usage" — say host memory."""
+
+    class CadvisorDown(NodesClient):
+        async def instant_query(self, query, ts=None):
+            if query in (_NODES["used_mem_a"], _NODES["used_mem_b"]):
+                return {"resultType": "vector", "result": [_node_sample(NODE_B, 2**30)]}
+            if query == _NODES["used_mem_c"]:
+                return {"resultType": "vector", "result": [_node_sample(NODE_A, 500 * 2**30)]}
+            if query == _NODES["cadvisor_up"]:
+                return {"resultType": "vector", "result": [_node_sample(NODE_A, 0), _node_sample(NODE_B, 1)]}
+            return await NodesClient.instant_query(self, query, ts)
+
+    data = _nodes_client(CadvisorDown).get("/api/nodes?filter=all").json()
+    by_node = {n["node"]: n for n in data["nodes"]}
+    assert by_node[NODE_A]["cadvisor_up"] == 0
+    assert by_node[NODE_A]["mem_source"] == "node"
+    assert by_node[NODE_A]["used_mem"] == pytest.approx(500 * 2**30)  # host memory, not a dash
+    assert by_node[NODE_A]["used_mem_pct"] == pytest.approx(100 * 500 * 2**30 / (700 * 2**30), abs=0.1)
+    assert by_node[NODE_B]["cadvisor_up"] == 1
+    assert by_node[NODE_B]["mem_source"] == "cadvisor"
+    assert by_node[NODE_B]["used_mem"] == pytest.approx(2**30)
+
+
 def test_nodes_fail_soft_per_family():
     class Partial(NodesClient):
         async def instant_query(self, query, ts=None):
@@ -859,11 +883,284 @@ def test_nodes_zero_allocatable_never_divides():
     assert top["req_cpu_pct"] is None and top["used_cpu_pct"] is None  # no ZeroDivisionError
 
 
+# ---------------------------------------------------------------------------
+# Storage (node-local pools + persistent volumes): /api/storage
+# ---------------------------------------------------------------------------
+
+STORAGE_A = "pcai-se-scs04.hst.lab"  # GPU node: root + containerd (bind-mounted 3x) + boot + efi
+STORAGE_B = "pcai-se-ez-master01.hst.lab"
+_PV = dict(webui._PV_QUERIES)  # query name -> PromQL, so the stub keys stay stable
+_NODES = dict(webui._NODES_QUERIES)
+
+
+def _fs_sample(node, device, mountpoint, value, label="node"):
+    return {"metric": {label: node, "device": device, "mountpoint": mountpoint}, "value": [1757337600, str(value)]}
+
+
+class StorageClient(StubClient):
+    """kube-prometheus-stack-shaped storage stub.
+
+    scs04: root 348.2 GB at 78% used, containerd 3.077 TB at 33.9% mounted at
+    three paths (the SAME LV — one pool, not three), /boot 1.02 GB, /boot/efi
+    0.54 GB. master01: root 734.8 GB at 13% used, /boot, /boot/efi. The PV
+    side mirrors G2: 126.7 TB of mounted PVCs, 336.7 TB provisioned in
+    gl4f-filesystem, and the label-less (unclassed) bucket that must survive.
+    """
+
+    async def instant_query(self, query, ts=None):
+        if query == webui._NODES_FILTER_QUERY:
+            return {"resultType": "vector", "result": [_node_sample(STORAGE_A, 8)]}
+        spec = {
+            dict(webui._STORAGE_QUERIES)["fs_size_a"]: [
+                _fs_sample(STORAGE_A, "/dev/mapper/VolGroup-lv_root", "/", 348.2e9),
+                _fs_sample(STORAGE_A, "/dev/mapper/vg_containerd-lv_containerd", "/var/lib/containerd", 3077e9),
+                _fs_sample(STORAGE_A, "/dev/mapper/vg_containerd-lv_containerd", "/var/lib/docker", 3077e9),
+                _fs_sample(STORAGE_A, "/dev/mapper/vg_containerd-lv_containerd", "/var/lib/kubelet", 3077e9),
+                _fs_sample(STORAGE_A, "/dev/nvme0n1p2", "/boot", 1.02e9),
+                _fs_sample(STORAGE_A, "/dev/nvme0n1p1", "/boot/efi", 0.536e9),
+                _fs_sample(STORAGE_B, "/dev/mapper/vgroup-LVRoot", "/", 734.8e9),
+                _fs_sample(STORAGE_B, "/dev/mapper/vgroup-LVRoot", "/var/lib/docker", 734.8e9),
+                _fs_sample(STORAGE_B, "/dev/vda3", "/boot", 0.2475e9),
+                _fs_sample(STORAGE_B, "/dev/vda2", "/boot/efi", 0.0209e9),
+            ],
+            dict(webui._STORAGE_QUERIES)["fs_avail_a"]: [
+                _fs_sample(STORAGE_A, "/dev/mapper/VolGroup-lv_root", "/", 76.6e9),
+                _fs_sample(STORAGE_A, "/dev/mapper/vg_containerd-lv_containerd", "/var/lib/containerd", 2034e9),
+                _fs_sample(STORAGE_A, "/dev/mapper/vg_containerd-lv_containerd", "/var/lib/docker", 2034e9),
+                _fs_sample(STORAGE_A, "/dev/mapper/vg_containerd-lv_containerd", "/var/lib/kubelet", 2034e9),
+                _fs_sample(STORAGE_A, "/dev/nvme0n1p2", "/boot", 0.863e9),
+                _fs_sample(STORAGE_A, "/dev/nvme0n1p1", "/boot/efi", 0.529e9),
+                _fs_sample(STORAGE_B, "/dev/mapper/vgroup-LVRoot", "/", 639.1e9),
+                _fs_sample(STORAGE_B, "/dev/mapper/vgroup-LVRoot", "/var/lib/docker", 639.1e9),
+                _fs_sample(STORAGE_B, "/dev/vda3", "/boot", 0.080e9),
+                _fs_sample(STORAGE_B, "/dev/vda2", "/boot/efi", 0.0197e9),
+            ],
+            # --- persistent volumes: deduped by CSI volume handle -------------
+            # models-pvc is ONE 5 TiB VastData volume shared by 49 PVs; 13 of
+            # its mounts report the same 4.326e12 bytes, and summing mounts
+            # (pv_used_raw) is 9.6x the truth.
+            _PV["pv_used"]: [_scalar_sample(6.533e12)],
+            _PV["pv_capacity"]: [_scalar_sample(5.36e13)],
+            _PV["pv_used_raw"]: [_scalar_sample(6.258e13)],
+            _PV["pv_capacity_raw"]: [_scalar_sample(1.267e14)],
+            _PV["pv_provisioned"]: [
+                _class_sample("gl4f-filesystem", 6.695e13),
+                _class_sample(None, 1.075e12),  # 2 PVs with no storageclass
+                _class_sample("nfs-csi", 1.074e11),
+            ],
+            _PV["pv_class_pvs"]: [
+                _class_sample("gl4f-filesystem", 786),
+                _class_sample("nfs-csi", 1),
+                _class_sample(None, 2),
+            ],
+            _PV["pv_volumes"]: [
+                _volume_sample("pvc-67cd2488-e666-4724-8fb5-2a83c38e90e5", "gl4f-filesystem", 49),
+                _volume_sample("pvc-a357f5f9-6ad5-4dfb-a97e-a3eb00812333", "gl4f-filesystem", 51),
+                _volume_sample("pvc-24e5cf60-0b7b-4865-b7a7-ce510092844e", "gl4f-filesystem", 1),
+                _volume_sample("pvc-11111111-2222-3333-4444-555555555555", "nfs-csi", 1),
+                _volume_sample("pvc-99999999-8888-7777-6666-555555555555", "", 2),
+            ],
+            _PV["pv_namespaces"]: [_scalar_sample(163)],
+            _PV["pv_mounts"]: [_scalar_sample(420)],
+            _PV["pv_top"]: [
+                _handle_sample("pvc-67cd2488-e666-4724-8fb5-2a83c38e90e5", 4.326e12),
+                _handle_sample("pvc-c6734a0a-7f50-493b-bac9-57cbd8823586", 5.106e11),
+            ],
+            _PV["pv_top_raw"]: [
+                {
+                    "metric": {"namespace": "project-user-andrew-bydlon", "persistentvolumeclaim": "models-pvc"},
+                    "value": [1757337600, str(8.652e12)],
+                },
+            ],
+        }
+        if query in spec:
+            return {"resultType": "vector", "result": spec[query]}
+        return await StubClient.instant_query(self, query, ts)
+
+
+def _volume_sample(handle, storageclass, pv_count):
+    return {"metric": {"csi_volume_handle": handle, "storageclass": storageclass}, "value": [1757337600, str(pv_count)]}
+
+
+def _handle_sample(handle, value):
+    return {"metric": {"csi_volume_handle": handle}, "value": [1757337600, str(value)]}
+
+
+def _scalar_sample(value):
+    return {"metric": {}, "value": [1757337600, str(value)]}
+
+
+def _class_sample(storageclass, value):
+    metric = {} if storageclass is None else {"storageclass": storageclass}
+    return {"metric": metric, "value": [1757337600, str(value)]}
+
+
+def _storage_client(client_cls=StorageClient):
+    cfg = PromConfig(base_url="http://prom.test:9090")
+    return TestClient(Starlette(routes=webui.build_ui_routes(client_cls(), cfg)))
+
+
+def test_storage_dedupes_pools_per_device():
+    data = _storage_client().get("/api/storage").json()
+    by_node = {n["node"]: n for n in data["nodes"]}
+    assert set(by_node) == {STORAGE_A, STORAGE_B}
+    node_a = by_node[STORAGE_A]
+    # three mountpoints of the containerd LV collapse into ONE pool
+    assert [p["pool"] for p in node_a["pools"]] == ["root", "containerd", "boot", "efi"]
+    containerd = node_a["pools"][1]
+    assert containerd["device"] == "/dev/mapper/vg_containerd-lv_containerd"
+    assert containerd["mountpoint"] == "/var/lib/containerd"  # the preferred name wins
+    assert containerd["size"] == pytest.approx(3077e9)
+    assert containerd["pct"] == pytest.approx(33.9, abs=0.1)
+    assert node_a["pools"][0]["pct"] == pytest.approx(78.0, abs=0.1)
+    # the node total sums the DEDUPED pools, not the raw (3x containerd) series
+    assert node_a["size"] == pytest.approx(348.2e9 + 3077e9 + 1.02e9 + 0.536e9)
+    assert node_a["used"] == pytest.approx(271.6e9 + 1043e9 + 0.157e9 + 0.007e9, rel=0.01)
+    assert node_a["pct"] == pytest.approx(100 * node_a["used"] / node_a["size"], abs=0.1)
+    assert node_a["gpu_node"] is True and by_node[STORAGE_B]["gpu_node"] is False
+    assert node_a["hostname"] == "pcai-se-scs04"
+    assert data["summary"]["nodes"] == 2 and data["summary"]["pools"] == 7  # 4 + 3
+
+
+def test_storage_pv_block_dedupes_by_volume_handle():
+    """49 PV objects are ONE VastData volume: count it once, not 49 times."""
+    pv = _storage_client().get("/api/storage").json()["pv"]
+    assert pv["deduped"] is True
+    # deduped figures, not the per-mount sums (which inflate used 9.6x here)
+    assert pv["used"] == pytest.approx(6.533e12)
+    assert pv["used_raw"] == pytest.approx(6.258e13)
+    assert pv["capacity"] == pytest.approx(5.36e13)
+    provisioned = 6.695e13 + 1.075e12 + 1.074e11  # gl4f + 2 unclassed PVs + nfs-csi
+    assert pv["provisioned"] == pytest.approx(provisioned)
+    assert pv["pct"] == pytest.approx(100 * 6.533e12 / provisioned, abs=0.1)
+    # 5 handles behind 104 PV objects, 3 of them shared by several PVs
+    assert pv["volumes"] == 5 and pv["pvs"] == 104
+    assert pv["shared_volumes"] == 3
+    assert pv["mounts"] == 420 and pv["namespaces"] == 163
+    classes = {c["storageclass"]: c for c in pv["classes"]}
+    assert classes["gl4f-filesystem"]["pvs"] == 786
+    assert classes["gl4f-filesystem"]["volumes"] == 3  # 49 + 51 + 1 PVs
+    assert classes["nfs-csi"]["volumes"] == 1
+    assert classes["(unclassed)"]["pvs"] == 2  # label-less PVs keep their bucket
+    # the biggest volume is named by its handle and carries its sharing count
+    top = pv["top"][0]
+    assert top["volume"] == "67cd2488"
+    assert top["pvs"] == 49
+    assert top["storageclass"] == "gl4f-filesystem"
+    assert top["used"] == pytest.approx(4.326e12)
+
+
+def test_storage_pv_falls_back_when_no_csi_handles():
+    """Clusters without csi_volume_handle keep the per-mount view, labelled."""
+
+    class NoCSI(StorageClient):
+        async def instant_query(self, query, ts=None):
+            if query in (_PV["pv_used"], _PV["pv_capacity"], _PV["pv_top"]):
+                return {"resultType": "vector", "result": []}
+            return await StorageClient.instant_query(self, query, ts)
+
+    pv = _storage_client(NoCSI).get("/api/storage").json()["pv"]
+    assert pv["deduped"] is False
+    assert pv["used"] == pytest.approx(6.258e13)  # the raw per-mount sum
+    assert pv["top"][0]["volume"] == "project-user-andrew-bydlon/models-pvc"
+    assert pv["top"][0]["pvs"] is None
+
+
+def test_storage_pv_queries_dedupe_by_volume_handle():
+    """The aggregates must collapse mounts of one volume before summing."""
+    queries = dict(webui._PV_QUERIES)
+    for name in ("pv_used", "pv_capacity", "pv_top"):
+        assert "max by (csi_volume_handle)" in queries[name], name
+        assert "kubelet_volume_stats" in queries[name], name
+    # kube_persistentvolume_capacity_bytes has no storageclass of its own: the
+    # class must ride the join or the per-class rows collapse into one.
+    assert "group_left(csi_volume_handle, storageclass)" in queries["pv_provisioned"]
+    assert "max by (persistentvolume, csi_volume_handle, storageclass)" in queries["pv_provisioned"]
+    assert queries["pv_used_raw"] == "sum(kubelet_volume_stats_used_bytes)"
+
+
+def test_storage_falls_back_to_nodename_join():
+    class NoNodeInfo(StorageClient):
+        async def instant_query(self, query, ts=None):
+            if query in (dict(webui._STORAGE_QUERIES)["fs_size_a"], dict(webui._STORAGE_QUERIES)["fs_avail_a"]):
+                return {"resultType": "vector", "result": []}  # no kube_node_info join
+            if query == dict(webui._STORAGE_QUERIES)["fs_size_b"]:
+                return {
+                    "resultType": "vector",
+                    "result": [_fs_sample("pcai-se-scs04", "/dev/mapper/x", "/", 100e9, label="nodename")],
+                }
+            if query == dict(webui._STORAGE_QUERIES)["fs_avail_b"]:
+                return {
+                    "resultType": "vector",
+                    "result": [_fs_sample("pcai-se-scs04", "/dev/mapper/x", "/", 25e9, label="nodename")],
+                }
+            return await StorageClient.instant_query(self, query, ts)
+
+    data = _storage_client(NoNodeInfo).get("/api/storage").json()
+    assert [n["node"] for n in data["nodes"]] == ["pcai-se-scs04"]
+    assert data["nodes"][0]["pools"][0]["pct"] == 75.0
+
+
+def test_storage_fails_soft_and_keeps_families_independent():
+    class NoPV(StorageClient):
+        async def instant_query(self, query, ts=None):
+            if query in dict(webui._PV_QUERIES).values():
+                raise PrometheusError("query error: no kubelet volume stats")
+            return await StorageClient.instant_query(self, query, ts)
+
+    data = _storage_client(NoPV).get("/api/storage").json()
+    assert data["summary"]["pools"] == 7  # node pools unaffected
+    assert data["pv"]["capacity"] is None and data["pv"]["classes"] == []
+    assert set(data["errors"]) == {name for name, _ in webui._PV_QUERIES}
+
+    class Boom(StubClient):
+        async def instant_query(self, query, ts=None):
+            raise PrometheusError("query error: unknown metric")
+
+    data = _storage_client(Boom).get("/api/storage").json()
+    assert data["nodes"] == [] and data["summary"]["pools"] == 0
+    assert data["pv"]["capacity"] is None
+    assert data["queries"]["fs_size_a"]  # the query map still ships for debugging
+
+
 def test_ui_serves_nodes_tab_and_axis_fix():
     html = webui._load_html()
     assert 'data-tab="nodes"' in html and "/api/nodes" in html
     assert "PROM_UI_NODE_FILTER" in html  # the note documents the env override
     assert 'id="axis-core"' in html and "axisTicks" in html
+
+
+def test_ui_serves_storage_panel():
+    html = webui._load_html()
+    assert "/api/storage" in html and 'id="storage-node-table"' in html
+    assert "poolBar" in html and "storageTile" in html  # per-node tile + pool bars
+    # the honest caveat ships with the panel: mounted filesystems only
+    assert "mounted filesystems only" in html
+    assert "deduped by CSI volume handle" in html
+
+
+def test_ui_nodes_trend_queries_are_valid_promql():
+    """Regression: the node-trend templates rendered "sum by (nodenode=~...)".
+
+    The label selector used to sit INSIDE the by() clause, which Prometheus
+    rejects with HTTP 400 ("1:17: parse error: unexpected character after '='"),
+    and String.replace() only substituted the first ${nodes}, so the selector
+    itself stayed a literal ${nodes}.
+    """
+    html = webui._load_html()
+    assert "sum by (node${nodes})" not in html
+    assert '.split("${nodes}").join(nodesRe)' in html
+    # the selector carries its own leading comma, so the unfiltered query
+    # cannot end up with a trailing comma inside the braces
+    assert "',node=~\"'" in html
+    for name in ("chart-nodes-cpu-trend", "chart-nodes-mem-trend"):
+        marker = f'fill("{name}", \''
+        start = html.index(marker) + len(marker)
+        end = html.index("'", start)
+        tmpl = html[start:end]
+        assert tmpl.count("${nodes}") == 1, tmpl
+        assert tmpl.startswith("sum by (node) "), tmpl
+        assert 'image!=""${nodes}}' in tmpl, tmpl
 
 
 def test_ui_serves_paged_results_and_page_free_csv():

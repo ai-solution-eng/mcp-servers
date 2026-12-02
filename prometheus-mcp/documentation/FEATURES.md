@@ -200,7 +200,27 @@ is console-sized):
   plus per-node 3h trends and a sortable table. GPU nodes are selected by
   default (auto-detected from the nvidia GPU allocatable); `nodeFilter`
   (values) or the browser filter input changes the selection (`all` =
-  every node).
+  every node). When a node's kubelet `/metrics/cadvisor` target is down —
+  every `container_*` series for that node disappears, which reads as a blank
+  cell and silently disables per-container alerts there — the node is flagged
+  `cAdvisor down` and its memory falls back to node-exporter's host figure,
+  marked `host`, so a missing measurement never looks like zero usage.
+- **Storage view** — every node's mounted storage pools (root LV, containerd
+  LV, `/boot`, `/boot/efi`) as one bar per pool inside that node's card,
+  plus a cluster-wide panel below: all nodes' pools in one sortable table,
+  and the persistent-volume side (used vs provisioned, volumes and PVs per
+  storage class, largest volumes). Pools are deduped per DEVICE — the
+  containerd LV is bind-mounted at `/var/lib/containerd`, `/var/lib/docker`
+  and `/var/lib/kubelet` and must not be counted three times — and the
+  persistent-volume figures are deduped per `csi_volume_handle`: the kubelet
+  reports a SHARED volume's statfs once per mount (and once per node when the
+  PVC is mounted on several), so on G2 summing PVCs overstated used bytes
+  9.6× (62.6 TB vs 6.5 TB) and provisioned capacity 5× (338 TB vs 68 TB) —
+  49 `models-pvc` PV objects are one 5 TiB VastData volume. Clusters without
+  CSI handles keep the per-mount view, labelled `deduped: false`. Only MOUNTED filesystems are visible: LVM
+  volume-group free extents and unmounted LVs are not in Prometheus
+  (node_exporter has no LVM collector), so the panel says "mounted
+  filesystems only" rather than implying a full pool view.
 - **Query editor** with charts, paged tables and shareable **deep links**:
   the expression + time range ride in the URL *fragment* (`#q=…&range=…`) —
   never the query string — so a shared link re-sends nothing to the server
