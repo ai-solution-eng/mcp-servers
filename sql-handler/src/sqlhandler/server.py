@@ -228,6 +228,12 @@ def _dispatch_tool(name: str, args: dict, request=None) -> tuple[str, bool]:
     if invalid:
         message, hints = invalid
         return message + _errors.structured(_errors.E_PARAM_INVALID, hints), True
+    # Identity is RE-DERIVED here from the presented credential
+    # (caller_from_request_state → caller_from_scope re-verifies the key/JWT/
+    # cookie on THIS call); the only scope["state"] slots read are populated
+    # by the key middleware after a match, and admin tools fail closed through
+    # _admin_gate (an anonymous caller is never admin).
+    # nosemgrep: AEGIS-LLM-006 - identity re-derived from the credential, never read from request state
     caller = _identity.caller_from_request_state(request)
     try:
         if name == "admin_grants":

@@ -1,0 +1,33 @@
+# AEGIS scan scope for K8S-MCP (k8s-mcp + k8s-mcp-customer, HPE PCAI) - read by every
+# AEGIS walker, engine and reviewer (aegis core/ignore.py) from the root of the tree
+# being scanned: THIS app directory (intake .../K8S-MCP.tar.gz), not the mcp_servers
+# monorepo root, whose ignore files are not part of this archive.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built - here that is
+# .pytest_cache/, every __pycache__/ and the two packaged chart tarballs - so nothing
+# below repeats those: a rule for a path that never reaches the scan is dead weight.
+# This app carries neither .gitignore nor .dockerignore at its root, so tar's list and
+# the scan config's own helm*/local/ are the only scope decisions made before this file.
+#
+# Deliberately IN scope: src/ and ui/ (both COPYed into the image), mcp_fleet_common/
+# (the fleet's own shared code, COPYed at Dockerfile:38 - never vendor-exclude it),
+# tests/, the helm templates and values-examples, documentation/, the dev-only harnesses
+# audit_forms.py and smoke_console.py, hardlinker.py, and every dependency manifest -
+# the SCA prong reads requirements.txt.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific site values for both charts - the deployment, not source.
+# helm/local/values.hosted-trial.yaml:4 states the convention verbatim: "helm/local
+# convention - LOCAL ONLY: never commit, never hardlink, never package". The directory
+# holds this site: helm/local/values.g2.yaml names its out-of-band API-key Secret
+# (k8s-mcp-2-0-apikey, :64), its release endpoint (k8s-mcp-2-0-server.${DOMAIN_NAME},
+# :154) and a measured site posture (:93); helm-customer/local/values-site.yaml is the
+# per-customer copy ("CUSTOMER site values TEMPLATE (helm-customer/local/, never ships)",
+# :1). Both charts' .helmignore already keep local/ out of the packaged chart. Restates
+# the scan config's own helm*/local/ so the scope travels with the repo instead of
+# depending on how the scan was created.
+helm*/local/

@@ -296,7 +296,7 @@ by construction, and the k8s seam only ever receives `dry_run=True`.
 | **Audit** | Tail of the JSONL audit file (last N lines, parsed): every plan, apply, delete, failure and refusal, with the configured file path — plus the **verify chain** button (hash-chain verdict over the same configured file). The endpoints read ONLY the configured `APPLYGATE_AUDIT_FILE` — client-selected paths are refused with 400. |
 | **Policy** | The effective namespace allowlist/blocklist + kind allowlist (from the same config functions the tools read), the default-deny state, and the unconditional Secret / cluster-scoped refusal texts — so a human can see exactly why a plan was refused. |
 
-### JSON API (all read-only)
+### JSON API (all read-only, all API-key gated)
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -306,6 +306,12 @@ by construction, and the k8s seam only ever receives `dry_run=True`.
 | `GET /api/resource_status?namespace=&kind=&name=` | Status excerpt (tool-equivalent, guardrails included) |
 | `GET /api/audit?lines=N` | Last N parsed audit entries — configured path only, traversal refused |
 | `GET /api/audit/verify` | The hash-chain verdict (`server.verify_audit_chain` over the same configured file) — parameter-free, traversal refused |
+
+The HTML shell (`/`, `/ui`) is served **public-but-inert** — it carries no
+data and must load so the console can render its API-key unlock bar. Every
+`/api/*` route above is keyed by the same middleware as `/mcp` (`X-API-Key`
+or `Authorization: Bearer`) and answers 401 without a key, so the shell alone
+discloses nothing.
 
 The console is gated by `webui.enabled` (values) → `APPLYGATE_WEBUI_ENABLED`
 (env; unset = on, `false|0|no|off` strips `/`, `/ui` and `/api/*` while
@@ -342,8 +348,10 @@ The console is gated by `webui.enabled` (values) → `APPLYGATE_WEBUI_ENABLED`
   `MCP_EXTRA_ALLOWED_HOSTS` entry when transport security is active, so sites
   only list EXTRA hosts. Real gateway auth still belongs in front
   (`ezua.enabled=true`).
-- **API-key auth — MANDATORY**: `/mcp` requires a key (`X-API-Key` or
-  `Authorization: Bearer`; the read-only console and probes stay public).
+- **API-key auth — MANDATORY**: `/mcp` AND every console `/api/*` data route
+  require a key (`X-API-Key` or `Authorization: Bearer`). Only the console
+  SHELL (`/`, `/ui`) and the k8s probes are public: the shell is inert markup
+  that carries no data and must load so the console can serve its unlock bar.
   The chart never creates the key Secret — pre-deploy it (§DEPLOYMENT 2.1).
   Keys are a comma-separated list (`api-keys=new,old`), which is the rotation
   mechanism; the server re-reads the env per request, so no restart is

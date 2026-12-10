@@ -173,6 +173,20 @@
   }
   .banner .lock { flex-shrink: 0; color: var(--accent); font-size: 14px; }
   .banner b { color: var(--accent); }
+  /* The API-key unlock bar: hidden until a 401 proves a key is required. */
+  .banner .banner-tag {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    border: 1px solid var(--yellow);
+    border-radius: 4px;
+    padding: 0 6px;
+    flex-shrink: 0;
+  }
+  .banner .banner-text { color: var(--text); }
+  .banner .banner-text b { color: var(--accent); }
   main.wrap { flex: 1; display: flex; flex-direction: column; min-height: 0; }
   .tabs { display: flex; gap: 4px; padding: 8px 14px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
   .tab {
@@ -420,6 +434,13 @@
   <span>Read-only console — mutations happen only through the MCP tools with explicit confirm flags, behind gateway authn.</span>
 </div>
 
+<div class="banner" id="authbar" style="display:none">
+  <span class="banner-tag">auth</span>
+  <span class="banner-text">This deployment requires an API key (server env <b>APPLYGATE_API_KEYS</b>).</span>
+  <input id="api-key-input" class="inline wide" style="flex:1;min-width:220px" placeholder="API key" spellcheck="false" type="password" />
+  <button id="api-key-save" title="Store the key for this tab (sessionStorage only)">unlock</button>
+</div>
+
 <main class="wrap">
   <div class="tabs">
     <button class="tab active" data-tab="plan">Plan</button>
@@ -536,18 +557,59 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const state = { tab: "plan", autoTimer: null, policyLoaded: false };
+const state = {
+  tab: "plan",
+  autoTimer: null,
+  policyLoaded: false,
+  // API key for /api/* — sessionStorage ONLY (hard fleet rule; the theme key
+  // below is not a secret and may stay in localStorage).
+  key: (() => { try { return sessionStorage.getItem("applygate-key") || ""; } catch (e) { return ""; } })(),
+};
 
 // ---- tiny fetch + render helpers -------------------------------------------
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  // API-key auth (fleet pattern): every call carries X-API-Key when a key is
+  // set; a 401 clears it and surfaces the unlock bar. sessionStorage only —
+  // never localStorage (the K8S-MCP console rule).
+  const headers = Object.assign({}, (opts && opts.headers) || {});
+  if (state.key) headers["X-API-Key"] = state.key;
+  const res = await fetch(path, Object.assign({}, opts, { headers: headers }));
   let data = null;
   try { data = await res.json(); } catch (e) { /* non-JSON */ }
+  if (res.status === 401) {
+    setKey("");
+    showAuthBar();
+    throw new Error("401 — enter your API key to unlock this console");
+  }
   if (!res.ok || (data && data.error)) {
     throw new Error((data && data.error) || ("HTTP " + res.status));
   }
   return data;
 }
+
+// ---- API-key gate (fleet pattern: workbench / K8S-MCP consoles) -------------
+function setKey(k) {
+  state.key = k;
+  try {
+    if (k) sessionStorage.setItem("applygate-key", k);
+    else sessionStorage.removeItem("applygate-key");
+  } catch (e) { /* sessionStorage unavailable (file://) — key lives in memory only */ }
+}
+function showAuthBar() { $("authbar").style.display = "flex"; $("api-key-input").focus(); }
+function hideAuthBar() { $("authbar").style.display = "none"; }
+$("api-key-save").onclick = () => {
+  const k = $("api-key-input").value.trim();
+  if (!k) return;
+  setKey(k);
+  $("api-key-input").value = "";
+  hideAuthBar();
+  refreshStatus();
+  if (state.tab === "audit") loadAudit();
+  if (state.tab === "policy") loadPolicy();
+};
+$("api-key-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("api-key-save").onclick();
+});
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({

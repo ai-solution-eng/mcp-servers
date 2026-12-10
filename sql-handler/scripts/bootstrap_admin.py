@@ -76,9 +76,12 @@ sys.path.insert(0, str(_bootstrap_src()))
 
 from sqlhandler.mcp_fleet_common.audit import key_fingerprint  # noqa: E402
 
+# The defaults below are Kubernetes OBJECT IDENTIFIERS — the Secret's name,
+# the key inside its stringData, the policy ConfigMap's name and data key —
+# never credentials: the API key itself is generated per run in main().
 DEFAULT_NAMESPACE = "sqlhandler"
-DEFAULT_SECRET = "sqlhandler-apikey"
-DEFAULT_SECRET_KEY = "api-keys"
+DEFAULT_SECRET = "sqlhandler-apikey"  # nosemgrep: AEGIS-SAST-015 — Secret NAME, not a credential
+DEFAULT_SECRET_KEY = "api-keys"  # nosemgrep: AEGIS-SAST-015 — Secret data KEY, not a credential
 DEFAULT_CONFIGMAP = "sqlhandler-policy"
 DEFAULT_POLICY_KEY = "policy.json"
 

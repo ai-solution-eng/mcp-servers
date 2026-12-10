@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 from . import errors as _errors
 from . import limits as _limits
-from . import observability, resources
+from . import observability, resources, sqlquote
 from . import policy as policy_mod
 from . import writes as writes_mod
 from .external import (
@@ -109,7 +109,10 @@ def _query_memory_size() -> int:
 
     Recorded (sql, duration, rows, error) tuples power the query-memory MCP
     resource — later agent sessions reuse proven query patterns instead of
-    rediscovering them. 0 disables recording. Default 50.
+    rediscovering them. The SQL is recorded with its string literals REDACTED
+    (see :func:`_redact_sql_literals`): the pattern is what is reusable, and a
+    literal can be a customer id, an email or a token (AEGIS-LLM-006). 0
+    disables recording. Default 50.
     """
     raw = os.environ.get("SQLHANDLER_QUERY_MEMORY_SIZE", "")
     try:
@@ -888,10 +891,10 @@ def _duckdb_temp_dir() -> str:
 def _current_temp_dir(con, setting: str = "temp_directory") -> str:
     """One DuckDB setting's current value ('' when unreadable)."""
     try:
-        row = con.execute(f"SELECT current_setting('{setting}')").fetchone()
+        value = sqlquote.current_setting(con, setting)
     except Exception:
         return ""
-    return str(row[0]) if row and row[0] is not None else ""
+    return "" if value is None else str(value)
 
 
 def _same_dir(current: str, wanted: str) -> bool:
@@ -1010,14 +1013,14 @@ def _duckdb_fs_lockdown(con) -> None:
         # disabled by configuration" — live-verified), so configure the spill
         # path HERE, while access is still open, and allowlist the same path.
         try:
-            con.execute(f"SET temp_directory='{temp_dir}'")
+            sqlquote.set_setting(con, "temp_directory", temp_dir)
             max_temp = _max_temp_directory_size()
             if max_temp:
-                con.execute(f"SET max_temp_directory_size='{max_temp}'")
+                sqlquote.set_setting(con, "max_temp_directory_size", max_temp)
         except Exception:
             logger.debug("DuckDB temp_directory could not be set before the lockdown", exc_info=True)
         try:
-            con.execute(f"SET allowed_directories=['{temp_dir}']")
+            sqlquote.set_setting(con, "allowed_directories", [temp_dir])
         except Exception as exc:  # DuckDB without allowed_directories
             global _spill_warned
             if not _spill_warned:
@@ -1136,6 +1139,9 @@ _POLICY_COLUMNS_MAX_TABLES = 500
 _CACHE_SAVE_DEBOUNCE_S = 2.0
 _budget_logged = False
 _budget_warned = False
+#: AEGIS-LLM-005: warn ONCE when an enforced-policy engine call arrives with no
+#: caller bound (the documented internal-trusted path — silent by construction).
+_unbound_caller_warned = False
 
 
 def _apply_memory_budget(con) -> None:
@@ -1158,10 +1164,10 @@ def _apply_memory_budget(con) -> None:
             return
         mem = budget.get("memory_limit")
         if mem:
-            con.execute(f"SET memory_limit='{mem}'")
+            sqlquote.set_setting(con, "memory_limit", str(mem))
         threads = budget.get("threads")
         if isinstance(threads, int) and threads:
-            con.execute(f"SET threads={int(threads)}")
+            sqlquote.set_setting(con, "threads", int(threads))
         # _duckdb_temp_dir(), NOT budget["temp_directory"]: the lockdown
         # allowlists exactly this path, so the two must be byte-identical or
         # spill-to-disk is refused under the closed posture (P1-2).
@@ -1176,10 +1182,10 @@ def _apply_memory_budget(con) -> None:
             # connection raises and would silently disable the rest of the
             # budget.
             if not _same_dir(_current_temp_dir(con), safe_dir):
-                con.execute(f"SET temp_directory='{safe_dir}'")
+                sqlquote.set_setting(con, "temp_directory", safe_dir)
             max_temp = _max_temp_directory_size()
             if max_temp and not _same_dir(_current_temp_dir(con, "max_temp_directory_size"), max_temp):
-                con.execute(f"SET max_temp_directory_size='{max_temp}'")
+                sqlquote.set_setting(con, "max_temp_directory_size", max_temp)
         con.execute("SET preserve_insertion_order=false")
         if not _budget_logged:
             _budget_logged = True
@@ -1333,6 +1339,91 @@ def _normalize_cache_sql(sql: str) -> str:
         return sql
 
 
+def _redact_sql_literals(text: str) -> str:
+    """Replace the CONTENTS of SQL string literals with ``?`` (query memory).
+
+    Query memory is retained beyond the request and re-served to later agent
+    sessions through the query-memory MCP resource, so a statement carrying an
+    inline literal — a customer id, an email, an access token — used to persist
+    a data value that store is not meant to hold (AEGIS-LLM-006). What the
+    resource is FOR is the SHAPE of a proven query (an agent reuses the pattern,
+    not the value), so ``WHERE ssn = '123-45-6789'`` is recorded as
+    ``WHERE ssn = '?'``.
+
+    Deliberately the mirror image of :func:`_normalize_cache_sql`: that scanner
+    BAILS to the raw text when it cannot prove a result is safe (a cache miss is
+    harmless), while this one keeps scanning and redacts WHENEVER unsure (an
+    un-redacted value is the harm). Double-quoted IDENTIFIERS stay verbatim — a
+    column name is schema, not data — doubled ``''`` escapes stay inside one
+    literal, and a dollar-quoted body / ``E'...'`` backslash escape is redacted
+    rather than reasoned about. SQL comments are kept verbatim (they are the
+    caller's own prose; the audit log retains the full statement by design).
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            # E'...' strings use BACKSLASH escapes; a backslash outside one is a
+            # literal character (verified on duckdb 1.5.5). Inside E'...', skip
+            # the escaped character so it cannot end the literal early.
+            escapes = i > 0 and text[i - 1] in "eE" and (i < 2 or not (text[i - 2].isalnum() or text[i - 2] == "_"))
+            i += 1
+            while i < n:
+                if escapes and text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == "'":
+                    if i + 1 < n and text[i + 1] == "'":
+                        i += 2  # doubled quote stays inside the literal
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append("'?'")
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if text[i] == '"':
+                    if i + 1 < n and text[i + 1] == '"':
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            out.append(text[start:i])  # identifier: kept byte-for-byte
+            continue
+        if ch == "-" and text[i : i + 2] == "--":
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+            out.append(text[i:end])
+            i = end
+            continue
+        if ch == "/" and text[i : i + 2] == "/*":
+            end = text.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            out.append(text[i:end])
+            i = end
+            continue
+        if ch == "$":
+            tag_match = re.match(r"\$[A-Za-z_0-9]*\$", text[i:])
+            if tag_match:
+                tag = tag_match.group(0)
+                close = text.find(tag, i + len(tag))
+                if close < 0:
+                    out.append(tag + "?")
+                    i = n
+                else:
+                    out.append(tag + "?" + tag)
+                    i = close + len(tag)
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _first_row(rel):
     """First row of a DuckDB relation, across DuckDB 1.x/2.x.
 
@@ -1452,7 +1543,8 @@ def _column_stats_queries(con, target: str, col: str, cap: int, top_n: int, col_
     staged = "__sqlhandler_colstats_sample"
     vcol = _safe_ident("__v")
     try:
-        con.execute(f"CREATE OR REPLACE TEMP TABLE {staged} AS SELECT {col_ident} AS {vcol} FROM ({inner})")
+        body = f"SELECT {col_ident} AS {vcol} FROM ({inner})"
+        sqlquote.create_or_replace_temp_table(con, staged, body)
         src = staged
         rc = vcol
     except Exception:
@@ -3233,7 +3325,7 @@ class SqlEngine:
                 return hit[1]
         con = self._external_connection()
         try:
-            rows = con.execute(f"DESCRIBE SELECT * FROM {qualified}").fetchall()
+            rows = sqlquote.describe_select(con, qualified)
         except Exception as exc:
             raise LakehouseError(f"Describing attached table '{qualified}' failed: {exc}") from exc
         finally:
@@ -3573,7 +3665,7 @@ class SqlEngine:
                 mask_sql = policy_mod.build_mask_select(
                     base, [f.name for f in dset.schema], rule.column_masks, rule.row_filter
                 )
-                con.execute(f"CREATE OR REPLACE VIEW {view} AS ({mask_sql})")
+                sqlquote.create_or_replace_view(con, view, mask_sql)
             # Masked columns are omitted up front: SUMMARIZE over the view
             # already excludes them, but an explicit column subset naming a
             # masked column must be refused honestly (not silently dropped).
@@ -3870,7 +3962,7 @@ class SqlEngine:
                     mask_sql = policy_mod.build_mask_select(
                         base, [f.name for f in dset.schema], rule.column_masks, rule.row_filter
                     )
-                    con.execute(f"CREATE OR REPLACE VIEW {target} AS ({mask_sql})")
+                    sqlquote.create_or_replace_view(con, target, mask_sql)
                 virtual = False
             stats = _column_stats_queries(con, target, col, cap, top_n, col_type)
         except LakehouseError:
@@ -3983,10 +4075,15 @@ class SqlEngine:
             return
         entry = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
-            "sql": sql[:500],
+            # Literals are redacted BEFORE the entry is persisted (AEGIS-LLM-006):
+            # query memory outlives the request and is re-served through the
+            # query-memory resource, so it keeps the statement's SHAPE, never a
+            # data value. DuckDB error text quotes offending values too, so the
+            # error field goes through the same redactor.
+            "sql": _redact_sql_literals(sql)[:500],
             "duration_ms": round(duration_ms, 1),
             "n_rows": n_rows,
-            "error": error[:200] if error else None,
+            "error": _redact_sql_literals(error)[:200] if error else None,
         }
         # Owner scope — set ONLY when the caller is known (enforcement keeps
         # the shared byte-identical shape when off: entries stay 5-key).
@@ -5937,7 +6034,7 @@ class SqlEngine:
                 columns = [f.name for f in dset.schema]
                 mask_sql = policy_mod.build_mask_select(base_name, columns, rule.column_masks, rule.row_filter)
                 for view in views:
-                    con.execute(f"CREATE OR REPLACE VIEW {view} AS ({mask_sql})")
+                    sqlquote.create_or_replace_view(con, view, mask_sql)
                 logger.debug(
                     "policy view registered for %s (filter=%s, masks=%s)",
                     info.path,
@@ -5990,10 +6087,23 @@ class SqlEngine:
             if caller is None:
                 caller = current_caller()
             if caller is None:
-                # NO caller context (engine internals/tests/pre-middleware):
-                # the empty rule. A real HTTP request always carries a Caller
-                # (anonymous at worst — which DOES get the default group);
-                # None is the internal trusted path, never a policy subject.
+                # NO caller context (engine internals/startup/tests, or a thread
+                # that cannot carry the contextvar): the empty rule. A real HTTP
+                # request ALWAYS carries a Caller (anonymous at worst — which DOES
+                # get the default group), so None is the internal trusted path,
+                # never a policy subject (ratified contract, asserted by
+                # tests/test_preview_fastpath.py::test_no_caller_context_keeps_fastpaths).
+                # AEGIS-LLM-005 read this as a fail-open fallback; it is not one on
+                # any shipped transport, but it IS the one silent way to skip
+                # masking — so a path that reaches it is made LOUD, once.
+                global _unbound_caller_warned
+                if not _unbound_caller_warned:
+                    _unbound_caller_warned = True
+                    logger.warning(
+                        "policy enforcement is ON and no caller is bound on an engine call: the "
+                        "internal-trusted path applies NO masking. Every request path forwards its "
+                        "Caller; this warning means one did not (further occurrences suppressed)."
+                    )
                 return TableRule()
             subject = getattr(caller, "subject", None)
             key_fp = getattr(caller, "key_fp", None)
@@ -6087,7 +6197,7 @@ class SqlEngine:
             try:
                 # OR REPLACE: for schema-less tables the bare and qualified
                 # names coincide — same SQL body, one view either way.
-                con.execute(f"CREATE OR REPLACE VIEW {view} AS ({definition})")
+                sqlquote.create_or_replace_view(con, view, definition)
             except Exception as exc:
                 # The definition parsed at catalog load, so a failure here
                 # is a binding problem (missing base table, type clash):
@@ -6947,6 +7057,18 @@ class SqlEngine:
             # pre-applied, so the plan shows less pushdown — a harmless
             # under-estimate of an already-cheaper path).
             self._register_schema(con, sql, version=version, materialize=False, caller=caller)
+            # Defence in depth for the ONE execute in this module that takes the
+            # CALLER's SQL: executing it is the product (a cost estimator for the
+            # query the caller is about to run), and explain_query already parsed
+            # it with assert_attached_readonly — but that guarantee must hold for
+            # THIS line, not only for that caller, so it is asserted again here.
+            # EXPLAIN of a write is refused by the parser rule (EXPLAIN ANALYZE
+            # would EXECUTE it), and internal relations are refused with it.
+            sql = assert_attached_readonly(sql)
+            # The caller's SQL is the service's INPUT, not an injection: it is parsed
+            # read-only by assert_attached_readonly above, its values bind through
+            # `params`, and only the constant EXPLAIN prefix is concatenated.
+            # nosemgrep: AEGIS-SAST-001 - caller SQL is the product input, parsed read-only first
             raw = con.execute("EXPLAIN (FORMAT JSON) " + sql, params).fetchall()
             tree = json.loads(raw[0][1])
             return {"tree": tree, "summary": self._explain_plan_summary(tree)}

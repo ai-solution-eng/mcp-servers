@@ -52,6 +52,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +70,10 @@ _HTML_CANDIDATES = (
 # never flood the browser (or the JSON payload) either.
 _MAX_AUDIT_LINES = 500
 _DEFAULT_AUDIT_LINES = 200
-_MAX_AUDIT_READ_BYTES = 32 * 1024 * 1024  # tail window (audit lives on a 1Gi PVC)
+# Tail window: 500 lines x ~200 B is ~100 KiB, so 4 MiB is ~40x headroom. The
+# window is read into memory AND decoded a second time, so this is the
+# per-request memory ceiling as much as a correctness bound.
+_MAX_AUDIT_READ_BYTES = 4 * 1024 * 1024
 
 # Query parameters that would try to redirect the audit read to a
 # caller-chosen file. The audit path is SERVER configuration, full stop —
@@ -227,6 +231,18 @@ def _read_audit_tail(path: str, lines: int) -> dict:
     return out
 
 
+def _internal_error(endpoint: str, exc: BaseException) -> JSONResponse:
+    """A 500 body that says nothing to the client and everything to the log.
+
+    Exception text can carry filesystem paths, API-server hostnames and other
+    internals. The console JSON API is reachable without authentication (the
+    webui routes are not behind the /mcp key gate), so the detail goes to
+    stderr and the client gets a stable, generic message instead.
+    """
+    print(f"[webui] {endpoint} failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    return JSONResponse({"error": f"internal error in {endpoint}"}, status_code=500)
+
+
 def build_ui_routes(plan_fn=None, status_fn=None) -> list:
     """Routes for the web UI + JSON API.
 
@@ -272,13 +288,13 @@ def build_ui_routes(plan_fn=None, status_fn=None) -> list:
                 }
             )
         except Exception as exc:
-            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+            return _internal_error("status", exc)
 
     async def api_policy(_request):
         try:
             return JSONResponse(_policy_snapshot())
         except Exception as exc:
-            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+            return _internal_error("policy", exc)
 
     async def api_plan(request):
         """The PLAN console — the only write-shaped endpoint, and it can never
@@ -306,7 +322,7 @@ def build_ui_routes(plan_fn=None, status_fn=None) -> list:
         try:
             result = await asyncio.to_thread(plan_body, namespace, manifest)
         except Exception as exc:
-            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+            return _internal_error("plan", exc)
         try:
             return JSONResponse(json.loads(result))
         except ValueError:
@@ -323,7 +339,7 @@ def build_ui_routes(plan_fn=None, status_fn=None) -> list:
         try:
             result = await asyncio.to_thread(status_body, namespace, kind, name)
         except Exception as exc:
-            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+            return _internal_error("resource_status", exc)
         try:
             return JSONResponse(json.loads(result))
         except ValueError:
@@ -356,9 +372,11 @@ def build_ui_routes(plan_fn=None, status_fn=None) -> list:
         try:
             payload = await asyncio.to_thread(_read_audit_tail, _audit_path(), lines)
         except _AuditReadError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=500)
+            # The message names the configured audit path and the OS error —
+            # internals for an unauthenticated route. Detail to stderr only.
+            return _internal_error("audit", exc)
         except Exception as exc:
-            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+            return _internal_error("audit", exc)
         return JSONResponse(payload)
 
     async def api_audit_verify(request):
@@ -378,7 +396,7 @@ def build_ui_routes(plan_fn=None, status_fn=None) -> list:
         try:
             verdict = await asyncio.to_thread(lambda: _server().verify_audit_chain(_audit_path()))
         except Exception as exc:
-            return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+            return _internal_error("audit_verify", exc)
         return JSONResponse(verdict)
 
     return [

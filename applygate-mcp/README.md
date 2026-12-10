@@ -43,7 +43,7 @@ namespaced kinds, and Secrets never pass through it.
 
 ```
 agent / read-only console ──▶ PCAI Istio gateway (optional, ezua.enabled)
-                                │  /mcp (API key) · / (console, read-only)
+                                │  /mcp (API key) · / (shell) · /api/* (API key)
                                 ▼
                             applygate-mcp pod :9102
                                 │  confirm → DNS-1123 → namespace policy

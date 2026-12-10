@@ -7,7 +7,12 @@ identity (subjects / key fingerprints, via groups) to table rules:
   covered tables (validated against each table's real schema at load with
   DuckDB's own binder — a filter naming a nonexistent column REFUSES the
   file, it never silently degrades),
-* ``column_masks`` — per-column ``redact`` | ``hash`` | ``<const>``,
+* ``column_masks`` — per-column ``redact`` | ``hash`` | ``<const>``. A
+  ``hash`` mask must be KEYED via ``SQLHANDLER_MASK_HASH_SECRET``: an unkeyed
+  digest of a low-entropy value (SSN, email, salary) is offline-enumerable,
+  so an UNKEYED hash mask is REFUSED at enforcement unless the operator
+  explicitly opts in to the legacy behaviour via
+  ``SQLHANDLER_MASK_HASH_ALLOW_UNKEYED`` (local/testing deployments only),
 * ``hidden_tables`` — glob list: tables that do not exist for that caller
   (list/describe/search/profile/scan/query all refuse or omit),
 * ``visible_tables`` — glob list, the ALLOW-list twin of ``hidden_tables``
@@ -122,7 +127,16 @@ POLICY_ENABLED_ENV = "SQLHANDLER_POLICY_ENABLED"
 #: email, salary) cannot be enumerated/rainbow-tabled and the digest is not
 #: comparable across deployments. UNSET = the plain digest (logged as one
 #: warning at load: enumerable).
+# nosemgrep: AEGIS-SAST-015 — the value is the env-var NAME, never a secret.
 MASK_HASH_SECRET_ENV = "SQLHANDLER_MASK_HASH_SECRET"  # secret-scan:allow (env var NAME, not a secret)
+
+#: The explicit opt-in for the LEGACY unkeyed hash-mask behaviour. UNSET (the
+#: default) = a hash mask with no keying secret is REFUSED at enforcement: an
+#: unkeyed digest of a low-entropy value (SSN, email, salary) is enumerable and
+#: preserves equality across rows/deployments, so it is a leak, not a mask.
+#: SET (truthy) = the pre-2026-12 plain digest (load-time warning only), for
+#: local/testing deployments that pin the legacy output.
+MASK_HASH_ALLOW_UNKEYED_ENV = "SQLHANDLER_MASK_HASH_ALLOW_UNKEYED"
 
 #: Hash algorithms the mask grammar SUPPORTS - DuckDB functions that exist in
 #: the pinned build. Anything else hash-SHAPED is a load-time refusal, never a
@@ -135,6 +149,7 @@ _MASK_VALUE_MAX = 256
 _POLICY_DENIED = "E_POLICY_DENIED"
 
 __all__ = [
+    "MASK_HASH_ALLOW_UNKEYED_ENV",
     "MASK_HASH_SECRET_ENV",
     "POLICY_DENIED",
     "POLICY_ENABLED_ENV",
@@ -309,6 +324,7 @@ class Policy:
                 # composition to default-deny (fail-closed across groups).
                 has_vis = True
                 visible = visible or _glob_hits(vis, table_path, table_name)
+            # nosemgrep: AEGIS-LLM-008 — case-insensitive matching only ADDS deny hits (over-hides, never under-hides); a deny list cannot be bypassed by case.
             hidden = hidden or _glob_hits(spec.get("hidden_tables") or [], table_path, table_name)
             for pattern, rule in (spec.get("tables") or {}).items():
                 if not isinstance(rule, dict):
@@ -317,7 +333,10 @@ class Policy:
                     continue
                 rf = rule.get("row_filter")
                 if isinstance(rf, str) and rf.strip():
-                    row_filters.append(rf.strip())
+                    # Composition re-check (defence in depth): load/first-use
+                    # binder validation is authoritative; this re-asserts the
+                    # structural invariant the AND-composition relies on.
+                    row_filters.append(_guard_row_filter(rf.strip(), table_path))
                 for col, mask in (rule.get("column_masks") or {}).items():
                     if isinstance(mask, str):
                         masks[str(col)] = mask
@@ -327,9 +346,24 @@ class Policy:
             # A hidden table has no visible columns or rows — the other
             # fields are moot (the caller must not even see it exists).
             return TableRule(hidden=True)
+        unkeyed = sorted(c for c, spec in masks.items() if _is_hash_mask_spec(spec))
+        if unkeyed and not mask_hash_secret() and not mask_hash_allow_unkeyed():
+            # A plain digest of a low-entropy value is enumerable offline, so
+            # serving it would leak exactly what the mask claims to hide.
+            # Refuse (fail closed) instead of shipping it and hoping the
+            # load-time warning was read; the env opt-out is the documented
+            # legacy escape hatch.
+            raise PolicyError(
+                f"table {table_path!r}: refusing UNKEYED hash column mask(s) {', '.join(unkeyed)} — "
+                "a digest of a low-entropy value (SSN, email, salary) is offline-enumerable. "
+                f"Set {MASK_HASH_SECRET_ENV} to KEY the digests, or set "
+                f"{MASK_HASH_ALLOW_UNKEYED_ENV}=1 to keep the legacy unkeyed behaviour "
+                "(local/testing deployments only)."
+            )
         # AND distinct row filters (identical filters across groups collapse).
         combined: str | None = None
         for f in dict.fromkeys(row_filters):
+            # nosemgrep: AEGIS-LLM-007 — every filter is binder-validated at load/first use (validate_row_filter) and re-guarded here before composition.
             combined = f if combined is None else f"({combined}) AND ({f})"
         return TableRule(row_filter=combined, column_masks=masks, hidden=False)
 
@@ -704,6 +738,32 @@ def mask_hash_secret(environ: dict[str, str] | None = None) -> str:
     return env.get(MASK_HASH_SECRET_ENV, "").strip()
 
 
+def mask_hash_allow_unkeyed(environ: dict[str, str] | None = None) -> bool:
+    """True when the operator explicitly opted in to UNKEYED hash masks.
+
+    The default posture REFUSES an unkeyed hash mask at enforcement
+    (:meth:`Policy.rule_for_table`); this legacy opt-in keeps the pre-2026-12
+    plain-digest behaviour for local/testing deployments that pin its output.
+    """
+    env = os.environ if environ is None else environ
+    return env.get(MASK_HASH_ALLOW_UNKEYED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_hash_mask_spec(spec: str) -> bool:
+    """True when a mask spec compiles to a (possibly truncated) digest.
+
+    Mirrors :func:`_mask_sql`'s grammar exactly: ``hash`` is an alias for
+    ``sha256`` and any of :data:`_MASK_HASH_ALGOS` (with an optional ``:n``
+    truncation) is a hash spec; every other spec is the REDACT constant or an
+    operator literal and exposes no digest.
+    """
+    lowered = str(spec).strip().lower()
+    algo = lowered.partition(":")[0]
+    if algo == "hash":
+        algo = "sha256"
+    return algo in _MASK_HASH_ALGOS
+
+
 def _mask_key_digest() -> str:
     """A non-secret digest of the mask key ('' when unkeyed).
 
@@ -884,9 +944,11 @@ def _warn_unkeyed_masks(origin: str) -> None:
     logger.warning(
         "policy %s uses UNKEYED hash column masks: a digest of a low-entropy value (SSN, email, "
         "salary) is enumerable and preserves equality across rows and deployments. Set %s to key "
-        "them (sha256(secret||value)).",
+        "them (sha256(secret||value)); unkeyed hash masks are now REFUSED at enforcement unless "
+        "%s=1 explicitly keeps the legacy behaviour.",
         origin,
         MASK_HASH_SECRET_ENV,
+        MASK_HASH_ALLOW_UNKEYED_ENV,
     )
 
 
@@ -949,6 +1011,96 @@ def build_mask_select(
     return sql
 
 
+#: Dollar-quoted string opener (``$$...$$`` / ``$tag$...$tag$``).
+_DOLLAR_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
+
+def _guard_row_filter(f: str, table: str) -> str:
+    """Cheap composition-time invariant on ONE already-validated row filter.
+
+    :func:`validate_row_filter` (load time, or first use for a table described
+    after the policy loaded) is the AUTHORITATIVE check: it PARSES the filter
+    with DuckDB's own parser and BINDS it against the table's real columns, so
+    a statement separator or a bogus expression can never reach composition.
+    This guard re-asserts the one structural property the ``AND``-composition
+    itself relies on — parentheses balance OUTSIDE literals, identifiers and
+    comments — so a filter can never close the ``(`` the composer wraps it in
+    and neutralise another group's filter (e.g. ``1=1) OR (TRUE`` would
+    otherwise turn ``(a) AND (b)`` into ``((a) AND (1=1)) OR (TRUE)``). Every
+    literal form DuckDB accepts ('' doubling, E'' backslash escapes, dollar
+    quoting, "" identifier quoting, -- and /* */ comments) is SKIPPED, so an
+    ordinary filter is never falsely refused. Binder-free; runs per composed
+    filter at rule resolution.
+    """
+    depth = 0
+    i = 0
+    n = len(f)
+    while i < n:
+        ch = f[i]
+        if f[i : i + 2] == "--":  # line comment: parens inside are not structure
+            nl = f.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if f[i : i + 2] == "/*":  # block comment (DuckDB NESTS these)
+            j = i + 2
+            comment_depth = 1
+            while j < n and comment_depth:
+                if f[j : j + 2] == "/*":
+                    comment_depth += 1
+                    j += 2
+                elif f[j : j + 2] == "*/":
+                    comment_depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            if comment_depth:
+                raise PolicyError(f"table {table!r}: row_filter has an unterminated block comment")
+            i = j
+            continue
+        if ch == "$":  # dollar-quoted string: skip the whole body
+            tag = _DOLLAR_TAG_RE.match(f, i)
+            if tag is not None:
+                end = f.find(tag.group(0), tag.end())
+                if end == -1:
+                    raise PolicyError(f"table {table!r}: row_filter has an unterminated dollar-quoted literal")
+                i = end + len(tag.group(0))
+                continue
+        if ch in ("'", '"'):  # string literal or quoted identifier
+            quote = ch
+            # E'...' honours backslash escapes; a plain '...' does not (DuckDB).
+            escaped = ch == "'" and i > 0 and f[i - 1] in "Ee" and (i < 2 or not (f[i - 2].isalnum() or f[i - 2] == "_"))
+            i += 1
+            closed = False
+            while i < n:
+                c = f[i]
+                if escaped and c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    if i + 1 < n and f[i + 1] == quote:  # doubled quote = literal
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise PolicyError(f"table {table!r}: row_filter has an unterminated quoted literal")
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise PolicyError(f"table {table!r}: row_filter closes a parenthesis it did not open")
+        i += 1
+    if depth:
+        raise PolicyError(f"table {table!r}: row_filter has unbalanced parentheses")
+    return f
+
+
 def validate_row_filter(row_filter: str, columns: list[str], table: str) -> str:
     """Validate one row filter: must PARSE as SQL and BIND as a boolean
     against the table's real columns (DuckDB's own parser+binder).
@@ -980,8 +1132,10 @@ def validate_row_filter(row_filter: str, columns: list[str], table: str) -> str:
         # planning-only (nothing executes). A filter naming a missing column
         # fails the binder; a filter comparing a column to any literal binds.
         quoted = ", ".join(f'NULL AS "{c.replace(chr(34), chr(34) * 2)}"' for c in columns) or "NULL AS __col"
+        # nosemgrep: AEGIS-SAST-001 — column names are double-quote identifiers with embedded quotes DOUBLED by the line above; this is DDL, not query text.
         con.execute(f"CREATE TEMP TABLE __pf AS SELECT {quoted} WHERE FALSE")
         try:
+            # nosemgrep: AEGIS-SAST-001 — operator-authored policy TEXT, parser+binder-validated here, on a throwaway fs-disabled connection; AND FALSE keeps it planning-only.
             con.execute(f"SELECT 1 FROM __pf WHERE ({text}) AND FALSE")
         except duckdb.BinderException as exc:
             raise PolicyError(f"table {table!r}: row_filter does not bind against the table's columns: {exc}") from exc

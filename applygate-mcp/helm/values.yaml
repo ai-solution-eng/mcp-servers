@@ -28,7 +28,7 @@ deployment:
 
 image:
   repository: ghcr.io/ai-solution-eng/applygate-mcp
-  tag: v0.5.1
+  tag: v0.6.1
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -61,6 +61,11 @@ callerPassthrough:
   trustedCidrs: ''
 
 webui:
+  # Console SHELL (/, /ui) is public-but-inert: it carries no data and must
+  # load so the unlock bar can render. Every /api/* data route requires the
+  # SAME API key as /mcp (X-API-Key / Bearer), so the console is unusable
+  # without it. No apply/delete endpoint exists; gateway authn in front
+  # stays recommended defence-in-depth.
   enabled: true
 
 namespaces:

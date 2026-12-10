@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "searxng-mcp"
-version = "1.7.2"
+version = "1.8.0"
 description = "SearXNG MCP Server — metasearch via a self-hosted SearXNG instance + content fetcher"
 authors = []
 requires-python = ">=3.10"
@@ -19,7 +19,7 @@ classifiers = [
 dependencies = [
     "httpx2>=2.12.0",
     "mcp>=2.0.0",
-    "starlette>=0.37.0",
+    "starlette>=0.40.0",
     "uvicorn>=0.27.0",
     "brotli>=1.1.0",
     "trafilatura>=2.0.0",

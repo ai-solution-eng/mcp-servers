@@ -60,14 +60,23 @@ Per-type notes:
   through DuckDB's filesystem layer, so the ``disabled_filesystems``
   lockdown does not apply to that read (only the extension LOAD itself
   does). There is no host/port/user for sqlite, ``password_env`` may be
-  omitted entirely, and ``params`` are not accepted.
+  omitted entirely, and ``params`` are not accepted. Because that read
+  bypasses the DuckDB lockdown, the optional ``SQLHANDLER_SQLITE_ROOT`` env
+  var turns on realpath containment: when set, the resolved path (symlinks
+  resolved) must live under that root or the entry is refused at startup.
+  UNSET = the operator-authored path is trusted exactly like ``host`` and the
+  credentials themselves (attach config is operator config, never caller
+  input — the same trust model as the nfs provider).
 * ``sqlserver``: the DSN is an ODBC/ADO.NET-style ``Key=value`` connection
-  string and TLS is on by default. ``Encrypt=yes;TrustServerCertificate=yes``
-  are appended as lenient defaults (self-signed server certificates are
-  accepted); operator ``params`` are appended after them and override them.
-  Note that in the mssql extension ``TrustServerCertificate`` is a synonym
-  of ``Encrypt`` (a conflicting pair fails the ATTACH loudly). The
-  extension validates credentials eagerly at ATTACH time.
+  string. TLS is REQUIRED and the server certificate is VERIFIED by default
+  (``Encrypt=yes;TrustServerCertificate=no`` — the mssql extension follows
+  the Microsoft-driver semantics/defaults here): a self-signed or forged
+  certificate on the network path is REFUSED instead of silently accepted.
+  A deployment that must talk to a self-signed (or plaintext) LOCAL-DEV
+  server sets the explicit opt-out ``SQLHANDLER_ATTACH_ALLOW_INSECURE_TLS=1``,
+  which restores the pre-2026-12 lenient DSN; ``params`` that would weaken
+  TLS below the default are refused at parse time (see the params note
+  below). The extension validates credentials eagerly at ATTACH time.
 * ``ducklake``: DuckDB's lakehouse format — a SQL catalog database (sqlite/
   postgres/MotherDuck/…) storing schemas/tables/snapshots/stats that point
   at Parquet data files on disk or object storage. ``catalog`` is the connect
@@ -141,7 +150,12 @@ Per-type notes:
 TLS and other driver options flow through the optional per-entry ``params``
 object — plain ``{key: value}`` pairs forwarded VERBATIM into the DSN after
 the built-in defaults, so ``params`` can override ``connect_timeout`` or add
-TLS options. Keys are lowercased and must match ``[a-z][a-z0-9_]*``; values
+TLS options. A pair that would WEAKEN transport security below the built-in
+posture (``sslmode=disable``, ``ssl_mode=DISABLED``, ``tls=false``,
+``encrypt=no``, ``trustservercertificate=yes``, ...) is REFUSED at parse time
+unless the explicit ``SQLHANDLER_ATTACH_ALLOW_INSECURE_TLS`` opt-out is set:
+params can tighten TLS, never silently downgrade it. Keys are lowercased and
+must match ``[a-z][a-z0-9_]*``; values
 are JSON scalars (non-strings coerced with ``str()``; nested objects/arrays
 rejected) matching ``[A-Za-z0-9_./:@=+ -]`` and at most 256 characters —
 single quotes, backslashes, semicolons and braces never reach the DSN, so a
@@ -266,7 +280,10 @@ _EXTENSIONS: dict[str, str] = {
 _EXTENSIONS["ducklake"] = "ducklake"
 
 # The catalog connect-string (the `catalog` spec field, WITHOUT the ducklake:
-# prefix) is operator-authored and forwarded verbatim into the ATTACH literal.
+# prefix) is operator-authored and forwarded into the ATTACH literal after
+# SQL-LITERAL ESCAPING: build_attach_sql DOUBLES every single quote, so the
+# value can never terminate the literal or append a statement (AEGIS-LLM-002
+# was a false positive on this line's old "verbatim" wording).
 # Accepted forms (DuckDB 1.5.5 ducklake extension):
 #   sqlite:<path>                 local sqlite catalog file (tests/dev/single node)
 #   postgres:<libpq key=val ...>  libpq connect string (may embed credentials)
@@ -345,6 +362,47 @@ _REJECTED_PARAM_KEYS = frozenset(
         "trusted_connection",
     }
 )
+
+#: Explicit opt-out for TRANSPORT-security weakening on attached databases.
+#: UNSET (the default): sqlserver REQUIRES TLS and VERIFIES the server
+#: certificate (Encrypt=yes;TrustServerCertificate=no), and a ``params`` pair
+#: that would disable TLS / certificate verification is refused at parse time.
+#: SET (truthy): the pre-2026-12 lenient posture returns for LOCAL-DEV
+#: deployments — sqlserver defaults to TrustServerCertificate=yes and
+#: TLS-weakening params are accepted.
+ALLOW_INSECURE_TLS_ENV = "SQLHANDLER_ATTACH_ALLOW_INSECURE_TLS"
+
+#: Opt-in containment root for sqlite attaches. The sqlite scanner opens the
+#: database file with its OWN sqlite3 (outside DuckDB's disabled_filesystems
+#: lockdown), so when this root is set the resolved path (symlinks resolved)
+#: MUST live under it or the entry is refused at startup. UNSET = the
+#: operator-authored path is trusted (attach config is operator config).
+SQLITE_ROOT_ENV = "SQLHANDLER_SQLITE_ROOT"
+
+#: params values that WEAKEN transport security relative to the built-in
+#: posture: refused at parse time unless ALLOW_INSECURE_TLS_ENV is set, so a
+#: params entry cannot silently DISABLE TLS or certificate verification
+#: (AEGIS-LLM-003 / AEGIS-LLM-004). The refusal list below covers the
+#: ODBC/Microsoft and libpq spellings; note the postgres TRANSPORT posture is
+#: libpq itself (default sslmode=prefer) - set sslmode=verify-full explicitly
+#: where a verified connection is required. Strengthening values (verify-full,
+#: require, tls=true, ssl_ca, ...) are always accepted.
+_TLS_DOWNGRADE_VALUES: dict[str, frozenset[str]] = {
+    # libpq: disable/allow/prefer all permit a cleartext or unverified connection.
+    "sslmode": frozenset({"disable", "disabled", "allow", "prefer"}),
+    "ssl_mode": frozenset({"disable", "disabled", "allow", "prefer"}),
+    # Microsoft/ODBC spellings.
+    "encrypt": frozenset({"no", "false", "0", "off"}),
+    "trustservercertificate": frozenset({"yes", "true", "1", "on"}),
+    "trust_server_certificate": frozenset({"yes", "true", "1", "on"}),
+    # Generic TLS switches: a falsy value disables the transport or its verification.
+    "tls": frozenset({"false", "0", "off", "no"}),
+    "ssl": frozenset({"false", "0", "off", "no"}),
+    "sslverify": frozenset({"false", "0", "off", "no"}),
+    "ssl_verify": frozenset({"false", "0", "off", "no"}),
+    "tls_verify": frozenset({"false", "0", "off", "no"}),
+    "verify": frozenset({"false", "0", "off", "no"}),
+}
 
 
 class ExternalAttachError(LakehouseError):
@@ -505,6 +563,64 @@ def _validate_params(raw: object, where: str) -> tuple[tuple[str, str], ...]:
     return tuple(out)
 
 
+def insecure_tls_allowed(environ: Mapping[str, str] | None = None) -> bool:
+    """True when the operator explicitly opted out of the TLS defaults.
+
+    The documented escape hatch for a self-signed / plaintext LOCAL-DEV
+    server (see :data:`ALLOW_INSECURE_TLS_ENV`); never a bare params entry,
+    so a config author cannot silently downgrade transport security.
+    """
+    env = os.environ if environ is None else environ
+    return env.get(ALLOW_INSECURE_TLS_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _reject_tls_downgrades(
+    pairs: tuple[tuple[str, str], ...], where: str, environ: Mapping[str, str] | None = None
+) -> None:
+    """Refuse a ``params`` pair that would weaken TLS below the built-in posture.
+
+    Transport security is a default, not an operator preference a config
+    snippet may quietly undo (AEGIS-LLM-004): the ONLY downgrade path is the
+    explicit :data:`ALLOW_INSECURE_TLS_ENV` opt-out.
+    """
+    if insecure_tls_allowed(environ):
+        return
+    for key, value in pairs:
+        weakening = _TLS_DOWNGRADE_VALUES.get(key)
+        if weakening is not None and value.strip().lower() in weakening:
+            raise ValueError(
+                f"{where}: params {key}={value!r} would weaken TLS below the built-in posture "
+                f"(TLS required / certificates verified) — set {ALLOW_INSECURE_TLS_ENV}=1 only "
+                "for a self-signed or plaintext LOCAL-DEV server"
+            )
+
+
+def _enforce_sqlite_containment(path: str, where: str, environ: Mapping[str, str] | None = None) -> None:
+    """Refuse a sqlite path that escapes ``SQLHANDLER_SQLITE_ROOT`` (opt-in).
+
+    The sqlite scanner opens the file with its own sqlite3, outside DuckDB's
+    ``disabled_filesystems`` lockdown (AEGIS-LLM-001). UNSET root = the
+    operator-authored path is trusted exactly like ``host``/credentials;
+    SET root = realpath containment (symlinks resolved), fail closed.
+    """
+    env = os.environ if environ is None else environ
+    root = env.get(SQLITE_ROOT_ENV, "").strip()
+    if not root:
+        return
+    resolved_root = os.path.realpath(root)
+    resolved = os.path.realpath(path)
+    try:
+        inside = os.path.commonpath([resolved_root, resolved]) == resolved_root
+    except ValueError:  # not both absolute / different drives
+        inside = False
+    if not inside:
+        raise ValueError(
+            f"{where}: sqlite database path {path!r} resolves outside {SQLITE_ROOT_ENV} "
+            f"({resolved_root!r}) — the sqlite scanner opens the file outside DuckDB's "
+            "filesystem lockdown, so containment is enforced here"
+        )
+
+
 def parse_attach_config(environ: dict[str, str] | None = None) -> list[AttachSpec]:
     """Parse SQLHANDLER_ATTACH / SQLHANDLER_ATTACH_FILE into validated specs.
 
@@ -642,6 +758,7 @@ def parse_attach_config(environ: dict[str, str] | None = None) -> list[AttachSpe
                 raise ValueError(f"{where}: database is required (for sqlite: the sqlite FILE PATH)")
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in database):  # NUL & control chars
                 raise ValueError(f"{where}: sqlite database path contains NUL/control characters")
+            _enforce_sqlite_containment(database, where, env)
         else:
             if not host:
                 raise ValueError(f"{where}: host is required")
@@ -775,6 +892,11 @@ def parse_attach_config(environ: dict[str, str] | None = None) -> list[AttachSpe
             for key, value in params:
                 _reject_dsn_whitespace(value, where, f"params.{key}")
 
+        # TLS is a DEFAULT, not a params preference: refuse a pair that would
+        # weaken it below the built-in posture (AEGIS-LLM-004) — the explicit
+        # env opt-out is the documented downgrade path, never a silent one.
+        _reject_tls_downgrades(params, where, env)
+
         specs.append(
             AttachSpec(
                 name=name,
@@ -868,23 +990,29 @@ def build_attach_sql(spec: AttachSpec, password: str | None) -> str:
     if spec.type == "sqlite":
         # The DSN is just the file path; quoting happens at the ATTACH-literal
         # level below (single quotes doubled). No key=value pairs at all.
+        # Defence in depth for a directly-constructed spec: the scanner opens
+        # this file outside DuckDB's fs lockdown, so an operator-configured
+        # SQLHANDLER_SQLITE_ROOT is enforced here too (parse time is primary).
+        _enforce_sqlite_containment(spec.database, f"attach {spec.name}")
         dsn = spec.database
     elif spec.type == "ducklake":
         # The catalog connect string rides the ducklake: URL scheme, which is
         # what makes DuckDB dispatch to the ducklake extension — an explicit
         # `TYPE ducklake` in the options clause DISABLES probing/creation on
         # 1.5.5 (verified empirically), so the options clause carries NO TYPE.
-        # The catalog string is operator-authored and forwarded verbatim
-        # (modulo the '' escaping below); the resolved password (MotherDuck
-        # catalogs) rides the motherduck_token option inside the URL — never
-        # echoed, scrubbed from errors by apply_external like every type.
+        # The catalog string is operator-authored and forwarded after
+        # SQL-literal escaping (the '' doubling below), so it cannot terminate
+        # the ATTACH literal or append a statement, whatever it contains
+        # (control characters are refused at parse time). The resolved password
+        # (MotherDuck catalogs) rides the motherduck_token option inside the
+        # URL — never echoed, scrubbed from errors by apply_external.
         dsn = f"ducklake:{spec.catalog}"
         if password:
             dsn += f"?motherduck_token={password}" if "?" not in spec.catalog else f"&motherduck_token={password}"
-        # The catalog string is operator-authored and cannot carry a single
-        # quote (the ATTACH-literal '' doubling below would corrupt it into a
-        # two-token statement), so doubling it here is a loud DuckDB syntax
-        # error — not an injection.
+        # SQL-literal escaping: doubling every single quote keeps the whole
+        # connect string INSIDE the ATTACH '…' literal (and the trailing
+        # motherduck_token append is escaped by the same pass), so no catalog
+        # value can break out of the statement.
         dsn = dsn.replace("'", "''")
         options = [f"DATA_PATH '{spec.data_path.replace(chr(39), chr(39) * 2)}'"] if spec.data_path else []
         if spec.read_only:
@@ -921,17 +1049,21 @@ def build_attach_sql(spec: AttachSpec, password: str | None) -> str:
         dsn = " ".join(f"{k}={v}" for k, v in pairs)
     elif spec.type == "sqlserver":
         # ODBC/ADO.NET-style connection string (the mssql extension parses
-        # this form natively; keys are case-insensitive there). Values are
-        # raw — params validation already bans ; ' \ { } — and TLS defaults
-        # are lenient (self-signed certificates accepted); params overlay
-        # can tighten them.
+        # this form natively; keys are case-insensitive there, with the
+        # Microsoft-driver TLS defaults). Values are raw — params validation
+        # already bans ; ' \ { } — and TLS is REQUIRED with the server
+        # certificate VERIFIED by default (AEGIS-LLM-003): a self-signed or
+        # forged certificate on the network path is refused. The explicit
+        # SQLHANDLER_ATTACH_ALLOW_INSECURE_TLS=1 opt-out restores the old
+        # lenient DSN for LOCAL-DEV servers; TLS-weakening params are refused
+        # at parse time (AEGIS-LLM-004) unless that opt-out is set.
         pairs = [
             ("Server", f"{spec.host},{spec.port}"),
             ("Database", spec.database),
             ("Uid", _odbc_quote(spec.user)),
             ("Pwd", _odbc_quote(password or "")),
             ("Encrypt", "yes"),
-            ("TrustServerCertificate", "yes"),
+            ("TrustServerCertificate", "yes" if insecure_tls_allowed() else "no"),
         ]
         pairs = _merge_params(pairs, spec.params, case_insensitive=True)
         dsn = ";".join(f"{k}={v}" for k, v in pairs)
@@ -1056,6 +1188,7 @@ def ensure_extensions(con, types: set[str]) -> None:
         except KeyError:
             raise ValueError(f"unknown attach type {t!r} (use one of {', '.join(sorted(_EXTENSIONS))})") from None
         try:
+            # nosemgrep: AEGIS-SAST-001 — {ext} is looked up in the FIXED _EXTENSIONS dict (an extension identifier), never config or caller input; LOAD takes an identifier, not a query.
             con.execute(f"LOAD {ext}")
         except Exception as exc:
             raise LakehouseError(
@@ -1079,6 +1212,7 @@ def apply_external(con, specs: list[AttachSpec], environ: dict[str, str] | None 
         return
     ext_dir = env.get("SQLHANDLER_DUCKDB_EXTENSION_DIR", "").strip()
     if ext_dir:
+        # nosemgrep: AEGIS-SAST-001 — ext_dir is an OPERATOR env value whose single quotes are DOUBLED below, so the literal cannot be terminated; not caller input.
         con.execute(f"SET extension_directory='{ext_dir.replace(chr(39), chr(39) * 2)}'")
     try:
         ensure_extensions(con, {s.type for s in specs})

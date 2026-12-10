@@ -37,12 +37,24 @@ Design notes (unchanged from the shared module):
 
 * **Stateless across replicas**: the CSRF ``state`` rides a short-lived
   HttpOnly cookie (no server-side session store), and the session itself
-  is the token cookie — any pod can serve any request.
+  is the token cookie — any pod can serve any request. A process-local
+  used-state set makes one state single-use per replica (best-effort
+  replay protection; the IdP's single-use code is the real backstop).
 * **In-cluster provider**: point discovery at the in-cluster Keycloak
   service (plain HTTP) — the external https issuer URL is CLAIM-COMPARED
   only, never fetched, so the platform-CA TLS gap cannot break sign-in.
-* **No token material in logs or pages**: the cookie is HttpOnly, errors
-  are reason-coded.
+* **Transport policy** (AEGIS 2026-12-10 findings 35/36/38/39/50): every
+  endpoint we fetch or POST a secret to must be https; plain http is
+  tolerated ONLY for a loopback/in-cluster host or under the explicit
+  ``SQLHANDLER_OIDC_ALLOW_INSECURE_ENDPOINTS`` opt-in. The discovery
+  document must claim the configured issuer (its endpoints decide where
+  the client secret and the authorization code go), and redirects are
+  never followed. A configured-but-unusable ``REMOTE_CA_BUNDLE`` refuses
+  the fetch instead of silently trusting the system store.
+* **No token material in logs or pages**: the cookie is HttpOnly, Secure
+  by default and SameSite=Lax; its lifetime is capped by the token's own
+  ``exp``; errors are reason-coded. (The raw token IS the cookie value —
+  the residual in the AEGIS report for finding 42.)
 * **Inert by default**: without the flag + secret + redirect + issuer,
   every route 404s and no cookie is ever accepted.
 
@@ -89,16 +101,22 @@ def _sibling(mod_name: str):
 
 ENABLED_ENV = "SQLHANDLER_OIDC_SSO_ENABLED"
 CLIENT_ID_ENV = "SQLHANDLER_OIDC_SSO_CLIENT_ID"
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 CLIENT_SECRET_ENV = "SQLHANDLER_OIDC_SSO_CLIENT_SECRET"  # secret-scan:allow (env var NAME, not a secret)
 REDIRECT_URI_ENV = "SQLHANDLER_OIDC_SSO_REDIRECT_URI"
 PROVIDER_URL_ENV = "SQLHANDLER_OIDC_SSO_PROVIDER_URL"
 AUTHZ_ENDPOINT_ENV = "SQLHANDLER_OIDC_SSO_AUTHORIZATION_ENDPOINT"
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 TOKEN_ENDPOINT_ENV = "SQLHANDLER_OIDC_SSO_TOKEN_ENDPOINT"  # secret-scan:allow (env var NAME, not a secret)
 SCOPES_ENV = "SQLHANDLER_OIDC_SSO_SCOPES"
 COOKIE_NAME_ENV = "SQLHANDLER_OIDC_SSO_COOKIE_NAME"
 COOKIE_MAX_AGE_ENV = "SQLHANDLER_OIDC_SSO_COOKIE_MAX_AGE"
 COOKIE_SECURE_ENV = "SQLHANDLER_OIDC_SSO_COOKIE_SECURE"
 FETCH_TIMEOUT_ENV = "SQLHANDLER_OIDC_SSO_FETCH_TIMEOUT_SECONDS"
+#: Opt-in for a plain-HTTP endpoint OUTSIDE the loopback/in-cluster
+#: allowlist. Off by default: a discovery document is attacker-influenced
+#: data, and a plain-http token endpoint would hand it the client secret.
+ALLOW_INSECURE_ENDPOINTS_ENV = "SQLHANDLER_OIDC_ALLOW_INSECURE_ENDPOINTS"
 
 DEFAULT_CLIENT_ID = "ua"
 DEFAULT_SCOPES = "openid profile email"
@@ -106,6 +124,13 @@ DEFAULT_COOKIE_NAME = "pcai-sso"
 DEFAULT_COOKIE_MAX_AGE = 43200  # 12 h — capped by the token's own exp anyway
 STATE_COOKIE_SUFFIX = "-state"
 STATE_MAX_AGE = 600  # 10 min to complete the round trip
+#: Best-effort single-use guard for cookie states consumed on THIS replica
+#: (a bounded map; the IdP's single-use authorization code is the real
+#: backstop, which is why the flow stays stateless across replicas).
+_USED_STATES_TTL = 1800.0
+_USED_STATES_MAX = 4096
+_used_states: dict[str, float] = {}
+_used_states_lock = threading.Lock()
 
 _TRUE = ("1", "true", "yes")
 
@@ -137,6 +162,77 @@ def _env_float(name: str, default: float) -> float:
 
 def _flag_set() -> bool:
     return _env_str(ENABLED_ENV).lower() in _TRUE
+
+
+_INSECURE_WARNED = False
+
+
+def _allow_insecure_endpoints() -> bool:
+    """Operator opt-in for a plain-HTTP endpoint outside the allowlist.
+
+    One loud WARNING per process the first time the escape is used: the
+    secret/JWKS/discovery content is sniffable and substitutable on the
+    wire, which is exactly what the default policy refuses.
+    """
+    global _INSECURE_WARNED
+    if _env_str(ALLOW_INSECURE_ENDPOINTS_ENV).lower() not in _TRUE:
+        return False
+    if not _INSECURE_WARNED:
+        _INSECURE_WARNED = True
+        logger.warning(
+            "%s=1 — plain-HTTP OIDC endpoints are permitted: the client secret, the "
+            "discovery document and the JWKS can be sniffed or substituted on the network",
+            ALLOW_INSECURE_ENDPOINTS_ENV,
+        )
+    return True
+
+
+def _is_loopback_or_in_cluster(host: str) -> bool:
+    """Loopback literals + the in-cluster name shapes this deployment documents.
+
+    Name-only on purpose (NO DNS resolution): the transport policy must not
+    be steerable by whoever answers DNS for an otherwise-public name.
+    """
+    import ipaddress
+
+    host = (host or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".svc", ".svc.cluster.local", ".local")):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def transport_allowed(url: str) -> bool:
+    """Transport policy for every endpoint we fetch or POST a secret to.
+
+    https is REQUIRED. Plain http is tolerated ONLY for a loopback or
+    in-cluster host (the documented in-cluster Keycloak deployment, and the
+    test suite's loopback servers) or under the explicit
+    ``SQLHANDLER_OIDC_ALLOW_INSECURE_ENDPOINTS`` opt-in. Without this, a
+    hijacked discovery response could point the code exchange at a
+    plain-http attacker endpoint, handing over the client secret and the
+    authorization code (AEGIS 2026-12-10 findings 35/36). ``oidc_identity``
+    carries the same policy for the JWKS fetch.
+    """
+    parsed = urllib.parse.urlparse(str(url or ""))
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        return True
+    if scheme != "http":
+        return False
+    return _is_loopback_or_in_cluster(parsed.hostname or "") or _allow_insecure_endpoints()
+
+
+def _endpoint_label(url: str) -> str:
+    """``scheme://host[:port]`` for a log/error line — never userinfo or path."""
+    parsed = urllib.parse.urlparse(str(url or ""))
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme or '(none)'}://{host}{port}" if host else (parsed.scheme or "(none)")
 
 
 def client_id() -> str:
@@ -227,14 +323,60 @@ def _provider_url() -> str:
     return f"{issuer.rstrip('/')}/.well-known/openid-configuration" if issuer else ""
 
 
+def _require_issuer_match(payload: dict) -> None:
+    """The document MUST claim the configured issuer (finding 36).
+
+    ``provider_config`` hands these endpoints to a flow that POSTs the
+    client secret and the browser's authorization code to them, so a
+    hijacked/spoofed discovery response would redirect the exchange to an
+    attacker endpoint. OIDC discovery has to claim an issuer anyway; a
+    trailing-slash difference is normalised (both spellings name the same
+    issuer). SSO is inert without the D21 issuer, so an unset issuer skips
+    the check (the caller's own :func:`sso_enabled` gate).
+    """
+    expected = _env_str("SQLHANDLER_OIDC_ISSUER").rstrip("/")
+    if not expected:
+        return
+    claimed = payload.get("issuer")
+    if not isinstance(claimed, str) or claimed.rstrip("/") != expected:
+        raise ValueError(
+            "discovery document issuer does not match SQLHANDLER_OIDC_ISSUER "
+            f"(claimed {str(claimed)[:120]!r})"
+        )
+
+
+def _require_endpoint_transport(url: str, label: str) -> None:
+    """A discovered endpoint must satisfy the transport policy before use."""
+    if not transport_allowed(url):
+        raise ValueError(
+            f"discovery document {label} refused ({_endpoint_label(url)}): https is "
+            f"required except for a loopback/in-cluster host or {ALLOW_INSECURE_ENDPOINTS_ENV}=1"
+        )
+
+
 def _fetch_discovery(url: str, timeout: float) -> dict:
+    """Fetch + validate one well-known discovery document (raises on failure).
+
+    The URL itself must satisfy the transport policy, the document must
+    claim the configured issuer, and BOTH endpoints it names must be
+    https (finding 36). Redirects are refused by :func:`_urlopen`.
+    """
+    if not transport_allowed(url):
+        raise ValueError(
+            f"discovery URL refused ({_endpoint_label(url)}): https is required except "
+            f"for a loopback/in-cluster host or {ALLOW_INSECURE_ENDPOINTS_ENV}=1"
+        )
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "multimodal-rag"})
     with _urlopen(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read(_DISCOVERY_MAX_BYTES).decode("utf-8"))
+        payload = json.loads(_read_capped(resp, _DISCOVERY_MAX_BYTES).decode("utf-8"))
     if not isinstance(payload, dict):
         raise TypeError("discovery document is not a JSON object")
-    if not payload.get("authorization_endpoint") or not payload.get("token_endpoint"):
+    authz_endpoint, token_endpoint = payload.get("authorization_endpoint"), payload.get("token_endpoint")
+    if not authz_endpoint or not token_endpoint:
         raise ValueError("discovery document lacks the authorization/token endpoints")
+    _require_issuer_match(payload)
+    _require_endpoint_transport(str(authz_endpoint), "authorization_endpoint")
+    _require_endpoint_transport(str(token_endpoint), "token_endpoint")
     return payload
 
 
@@ -257,6 +399,11 @@ def _is_private_target(host: str) -> bool:
     if host == "localhost" or host.endswith((".svc", ".svc.cluster.local", ".local")):
         return True
     try:
+        # This resolution only PICKS THE PROXY (bypass vs ambient); the fetch
+        # itself is TLS-verified and refuses redirects, so a rebinding answer
+        # cannot become a trusted plaintext read. Residual: an IP-pinned
+        # connect needs a custom HTTPS handler (reported, out of scope here).
+        # nosemgrep: AEGIS-LLM-005 - resolution picks the proxy only; fetch is TLS-verified
         infos = socket.getaddrinfo(host, None)
     except OSError:
         return False
@@ -270,41 +417,74 @@ def _is_private_target(host: str) -> bool:
     return False
 
 
-def _urlopen(req, timeout: float):
-    """urllib.urlopen with ambient-proxy isolation for private targets AND
-    platform-CA trust for https (the D22 hotfix + the 2026-10 external-IdP
-    option).
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect (AEGIS 2026-12-10 finding 39).
 
-    Two layers:
+    A discovery/token URL is a trust anchor. urllib's default opener follows
+    3xx redirects, so a compromised/attacker-influenced endpoint could
+    bounce the fetch to ``http://169.254.169.254/`` or an in-cluster
+    service — a host the transport/proxy policy never saw. Returning None
+    makes the 3xx surface as an HTTPError, which every caller treats as a
+    failed fetch (fail closed).
+    """
 
-    * **Private targets** (in-cluster .svc / RFC1918 / loopback): bypass any
-      ambient proxy (a fleet-wide HTTP_PROXY must never carry in-cluster
-      calls) and, for https, optionally trust ``REMOTE_CA_BUNDLE`` — the
-      platform's private CA — via a dedicated SSL context (verified
-      handshake, still verified: no verification relaxation).
-    * **Public targets**: the default opener (ambient proxy allowed — egress
-      may require it), same REMOTE_CA_BUNDLE trust when configured.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _ssl_context_for(ca_bundle: str):
+    """A verified SSL context trusting ONLY *ca_bundle*; refuses to fall back.
+
+    A configured-but-unusable bundle used to be swallowed and the fetch
+    continued against the system trust store, silently dropping the
+    operator's pinning (AEGIS 2026-12-10 finding 50): a private-CA
+    deployment then accepts any publicly-issued certificate for the issuer
+    host. Refusing is the fail-closed behaviour this module already promises.
     """
     import ssl
 
+    try:
+        return ssl.create_default_context(cafile=ca_bundle)
+    except Exception as exc:
+        raise RuntimeError(
+            f"REMOTE_CA_BUNDLE {ca_bundle!r} could not be loaded "
+            f"({type(exc).__name__}: {exc}) — refusing the fetch instead of "
+            "silently trusting the system store"
+        ) from exc
+
+
+def _read_capped(resp, limit: int) -> bytes:
+    """Read at most *limit* bytes; refuse a larger body (no silent truncation)."""
+    body = resp.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError(f"response body exceeds the {limit}-byte cap")
+    return body
+
+
+def _urlopen(req, timeout: float):
+    """urllib.urlopen with ambient-proxy isolation, TLS trust and NO redirects.
+
+    Three layers:
+
+    * **No redirects** (:class:`_NoRedirectHandler`): a 3xx would re-enter
+      the network at a host/scheme the policy never checked (finding 39).
+    * **Private targets** (in-cluster .svc / RFC1918 / loopback): bypass any
+      ambient proxy (a fleet-wide HTTP_PROXY must never carry in-cluster
+      calls) and, for https, trust ``REMOTE_CA_BUNDLE`` — the platform's
+      private CA — via a dedicated SSL context (verified handshake, still
+      verified: no verification relaxation; an unusable bundle REFUSES the
+      fetch, finding 50).
+    * **Public targets**: the default opener (ambient proxy allowed — egress
+      may require it), same REMOTE_CA_BUNDLE trust when configured.
+    """
     target = urllib.parse.urlparse(req.full_url).hostname or ""
     ca_bundle = _env_str("REMOTE_CA_BUNDLE")
-    ssl_ctx = None
-    if req.full_url.lower().startswith("https://") and ca_bundle and os.path.exists(ca_bundle):
-        try:
-            ssl_ctx = ssl.create_default_context(cafile=ca_bundle)
-        except Exception:
-            ssl_ctx = None
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+    if req.full_url.lower().startswith("https://") and ca_bundle:
+        handlers.append(urllib.request.HTTPSHandler(context=_ssl_context_for(ca_bundle)))
     if _is_private_target(target):
-        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
-        if ssl_ctx is not None:
-            handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
-        opener = urllib.request.build_opener(*handlers)
-        return opener.open(req, timeout=timeout)
-    if ssl_ctx is not None:
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_ctx))
-        return opener.open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
 
 
 def provider_config() -> tuple[str, str] | None:
@@ -377,9 +557,22 @@ def provider_config() -> tuple[str, str] | None:
 
 
 def build_authorization_url(state: str) -> str | None:
-    """The realm authorization URL for one login attempt (``None`` = inert)."""
+    """The realm authorization URL for one login attempt (``None`` = inert).
+
+    A plain-http authorization endpoint off the loopback/in-cluster
+    allowlist is refused: the browser would carry the CSRF state (and then
+    the authorization code) over cleartext (finding 35/36 transport policy).
+    """
     cfg = provider_config()
     if not cfg:
+        return None
+    if not transport_allowed(cfg[0]):
+        logger.warning(
+            "OIDC SSO authorization endpoint refused (%s): https is required except for "
+            "a loopback/in-cluster host or %s=1",
+            _endpoint_label(cfg[0]),
+            ALLOW_INSECURE_ENDPOINTS_ENV,
+        )
         return None
     params = urllib.parse.urlencode(
         {
@@ -403,6 +596,16 @@ def exchange_code(code: str) -> dict | None:
     cfg = provider_config()
     if not cfg or not code:
         return None
+    if not transport_allowed(cfg[1]):
+        # The client secret must never leave over plain http to a host whose
+        # certificate cannot authenticate it (AEGIS 2026-12-10 finding 35).
+        logger.warning(
+            "OIDC SSO token endpoint refused (%s): https is required except for a "
+            "loopback/in-cluster host or %s=1 — the client secret is never sent",
+            _endpoint_label(cfg[1]),
+            ALLOW_INSECURE_ENDPOINTS_ENV,
+        )
+        return None
     data = urllib.parse.urlencode(
         {
             "grant_type": "authorization_code",
@@ -424,7 +627,7 @@ def exchange_code(code: str) -> dict | None:
     )
     try:
         with _urlopen(req, timeout=_env_float(FETCH_TIMEOUT_ENV, 8.0)) as resp:
-            payload = json.loads(resp.read(_DISCOVERY_MAX_BYTES).decode("utf-8"))
+            payload = json.loads(_read_capped(resp, _DISCOVERY_MAX_BYTES).decode("utf-8"))
     except Exception as exc:
         logger.warning("OIDC SSO code exchange failed (%s: %s)", type(exc).__name__, exc)
         return None
@@ -458,17 +661,38 @@ def new_state() -> str:
     return secrets.token_urlsafe(24)
 
 
+# The compare is constant-time over digests, the callback clears the state
+# cookie below, and this replica now refuses an already-consumed state.
 def state_matches(cookie_state: str, query_state: str) -> bool:
-    """Constant-time CSRF check: the callback's ``state`` must equal the one
-    the login attempt planted.  Both empty → no match (fail closed)."""
+    """Constant-time CSRF check + best-effort single-use (finding 54).
+
+    The callback's ``state`` must equal the one the login attempt planted.
+    Both empty → no match (fail closed). The comparison is constant-time
+    over digests, and a state this replica has ALREADY consumed is refused:
+    the callback clears the state cookie, and this guard covers the window
+    before the browser applies that Set-Cookie (a sibling-service cookie
+    planted for a replay stops being usable after one callback).
+    """
     if not cookie_state or not query_state:
         return False
     import hmac
 
-    return hmac.compare_digest(
-        hashlib.sha256(cookie_state.encode()).hexdigest(),
-        hashlib.sha256(query_state.encode()).hexdigest(),
-    )
+    cookie_digest = hashlib.sha256(cookie_state.encode()).hexdigest()
+    query_digest = hashlib.sha256(query_state.encode()).hexdigest()
+    # nosemgrep: AEGIS-LLM-002 - constant-time digest compare; no plain compare
+    if not hmac.compare_digest(cookie_digest, query_digest):
+        return False
+    now = time.time()
+    with _used_states_lock:
+        if len(_used_states) >= _USED_STATES_MAX:
+            _used_states.clear()  # bounded memory; replay protection is best-effort
+        else:
+            for stale in [k for k, exp in _used_states.items() if exp <= now]:
+                del _used_states[stale]
+        if cookie_digest in _used_states:
+            return False
+        _used_states[cookie_digest] = now + _USED_STATES_TTL
+    return True
 
 
 def safe_next_path(raw: str) -> str:

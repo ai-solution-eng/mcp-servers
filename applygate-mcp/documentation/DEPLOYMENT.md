@@ -155,9 +155,11 @@ ServiceMonitor; `/metrics` serves on the same container port
 (prometheus-client import-guarded, honest fallback without it). Requires the
 prometheus-operator CRDs.
 
-**Console** — `webui.enabled` (`true`): the strictly read-only console at `/`
-(+ `/api/*`). It exposes NO apply/delete endpoints; `false` strips `/`,
-`/ui`, `/api/*` while `/mcp` and the health endpoints keep serving.
+**Console** — `webui.enabled` (`true`): the strictly read-only console at `/`.
+The HTML shell is public-but-inert; every `/api/*` data route needs the same
+API key as `/mcp` (the console shows an unlock bar). It exposes NO
+apply/delete endpoints; `false` strips `/`, `/ui`, `/api/*` while `/mcp` and
+the health endpoints keep serving.
 
 **Runtime** — `deployment.replicaCount` (`1`; stateless MCP 2.0 except the
 per-process plan session), `image.repository`/`tag`/`pullPolicy`
@@ -320,9 +322,11 @@ When `ezua.enabled=true` the chart renders one VirtualService on
 `istio-system/ezaf-gateway`: `/mcp` routes to the MCP server (port 9102,
 `ezua.virtualService.timeout`), and when `webui.enabled` the root route sends
 `/` and `/api/*` to the same service. The console is strictly read-only, so
-the gateway surface gains no mutation path, and `/mcp` itself requires the API
-key at the pod — but this is still a **WRITE-path server**: expose it only
-where the gateway enforces real auth (SSO/bearer at the ezaf-gateway).
+the gateway surface gains no mutation path; `/mcp` and every console `/api/*`
+route require the API key at the pod (only the inert HTML shell is public),
+and gateway authn stays recommended defence-in-depth — but this is still a
+**WRITE-path server**: expose it only where the gateway enforces real auth
+(SSO/bearer at the ezaf-gateway).
 
 This chart deliberately ships **no AuthorizationPolicy template**. Where your
 PCAI build offers the oauth2-proxy extension-provider pattern (see

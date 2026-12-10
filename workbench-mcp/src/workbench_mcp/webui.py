@@ -71,6 +71,7 @@ from .server import (
     _ws_delete,
     _ws_dir,
     _ws_list,
+    logger,
 )
 
 _HTML_CANDIDATES = (
@@ -111,7 +112,8 @@ def _err_payload(exc: Exception) -> JSONResponse:
     anything else -> 500."""
     if isinstance(exc, WorkbenchError):
         return JSONResponse({"error": str(exc)}, status_code=400)
-    return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+    logger.exception("webui: unhandled error")
+    return JSONResponse({"error": "internal error", "kind": type(exc).__name__}, status_code=500)
 
 
 async def _json_body(request) -> dict:

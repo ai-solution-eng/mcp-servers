@@ -1,11 +1,11 @@
 """Tests for the applygate API-key middleware on /mcp (fleet pattern: K8S-MCP).
 
 Scope matrix pinned here (fleet-audit CRITICAL): /mcp — the cluster's entire
-governed write surface — requires a key; the read-only console (/, /ui,
-/api/* — plan previews are ALWAYS dry-run, audit tail, policy view) and the
-k8s probes stay public, exactly like K8S-MCP's inert console. Open-in-dev-
-mode, both header forms, multi-key overlap rotation, and per-request env
-re-read are all covered.
+governed write surface — AND every /api/* console data route require a key.
+Only the console SHELL (/, /ui) and the k8s probes stay public: the shell is
+inert markup that must load so the console can render its unlock bar, and it
+carries no cluster data. Open-in-dev-mode, both header forms, multi-key
+overlap rotation, and per-request env re-read are all covered.
 
 NOTE: never drive /mcp with a bare GET — the streamable-http transport treats
 GET as an SSE stream request and blocks the TestClient. The positive-path
@@ -61,16 +61,21 @@ def test_open_when_no_keys_configured(app, monkeypatch):
         assert ping(c, {}).status_code == 200
 
 
-def test_health_and_console_public_even_with_keys(app, monkeypatch):
-    """Probes and the read-only console stay public (no mutation endpoints)."""
+def test_probes_and_shell_public_api_keyed(app, monkeypatch):
+    """Probes + the inert console SHELL stay public; /api/* is keyed like /mcp."""
     monkeypatch.setenv(server.APPLYGATE_API_KEYS_ENV, "k1")
     with TestClient(app) as c:
         assert c.get("/health").status_code == 200
         assert c.get("/healthz").status_code == 200
+        # The shell must stay reachable, or the unlock bar can never be served.
         assert c.get("/").status_code == 200
-        # Read-only console APIs stay reachable (plan is always dry-run).
-        r = c.post("/api/plan", content=b"not json")
-        assert r.status_code == 400  # reached the handler, not the gate
+        assert c.get("/ui").status_code == 200
+        # The JSON API is keyed: the gate answers before any handler does.
+        assert c.get("/api/status").status_code == 401
+        assert c.post("/api/plan", content=b"not json").status_code == 401
+        # With the key the handler is reached (400 = bad body, not the gate).
+        r = c.post("/api/plan", content=b"not json", headers={"X-API-Key": "k1"})
+        assert r.status_code == 400
 
 
 def test_mcp_missing_key_is_401(app, monkeypatch):

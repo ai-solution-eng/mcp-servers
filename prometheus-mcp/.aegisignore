@@ -1,0 +1,30 @@
+# AEGIS scan scope for prometheus-mcp - read by every AEGIS walker, engine and reviewer
+# (aegis core/ignore.py) from the root of the tree being scanned.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where the comment says why.
+#
+# Deliberately IN scope: src/ (the whole prometheus_mcp package), tests/, ui/index.html,
+# helm templates and values, documentation/, the fleet-hardlinked mcp_auth.py, and every
+# dependency manifest and lockfile - the SCA prong reads those.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific site values, and this repo's only real credential.
+# helm/local/ holds the full SE-G2 and direct reference values documents (header:
+# "LOCAL ONLY - never commit, never hardlink, never package (see .helmignore)")
+# plus secret.prometheus-mcp-apikey.yaml, the generated Kubernetes Secret carrying
+# the live api-keys value that values.g2.yaml wires in via apiKey.existingSecret.
+# helm/.helmignore keeps local/ out of the packaged chart and
+# helm/values-examples/README.md names this directory as the private home for site
+# values. The scan config passes helm*/local/ and .dockerignore hides it too, so this
+# rule changes nothing in TODAY's scan; it is restated deliberately so the scope
+# travels with the repo. It is also the only in-tree rule that can: when this app is
+# scanned as its own root, the monorepo .gitignore that ignores **/helm*/local/ is
+# never read (a subdirectory scan root only sees files inside it).
+helm*/local/

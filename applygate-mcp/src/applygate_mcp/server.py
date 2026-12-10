@@ -1654,12 +1654,16 @@ def _mcp_transport_security():
 # deployment: the chart wires the key env from an operator-created Secret and
 # the pod fails loud until it exists (the K8S-MCP invariant).
 #
-# * Scope: ONLY paths under /mcp are enforced. The read-only console
-#   (/, /ui, /api/*: plan previews that are ALWAYS dry-run, audit tail,
-#   effective-policy view) and /health+/healthz stay public — the console
-#   has no mutation endpoints (verified in test_webui.py) and no key-input
-#   UI yet. External exposure still requires the gateway's authn; giving
-#   the console a login is the documented follow-up.
+# * Scope: /mcp AND every /api/* data route are keyed by the SAME middleware
+#   (one predicate, see _build_http_app). The HTML shell (/, /ui) stays
+#   public ON PURPOSE: it is inert markup that must load for the console to
+#   render its unlock bar, and it carries no cluster data. /api/* — the plan
+#   preview (ALWAYS dry-run), resource status, audit tail and the
+#   effective-policy view — answers 401 until the browser supplies the key.
+#   There is still NO apply/delete endpoint anywhere in the console
+#   (verified in test_webui.py), so the cluster's only write surface remains
+#   the /mcp tools' confirm gates. Gateway authn in front stays recommended
+#   defence-in-depth.
 # * One-address wiring: the UNIVERSAL MCP_API_KEYS is honored alongside the
 #   per-server APPLYGATE_API_KEYS (key sets unioned, constant-time compares).
 #   Comma-separated keys are the OVERLAP mechanism: append the new key,
@@ -1670,6 +1674,13 @@ def _mcp_transport_security():
 APPLYGATE_API_KEYS_ENV = "APPLYGATE_API_KEYS"
 
 AUTH_ENV_NAMES = (mcp_auth.UNIVERSAL_API_KEYS_ENV, APPLYGATE_API_KEYS_ENV)
+
+# Escape hatch for the fail-closed HTTP-auth check in main(). With no keys
+# configured the fleet middleware treats auth as DISABLED (local dev mode);
+# that is never a safe default for a governed WRITE server that ships as an
+# image, so the HTTP transport refuses to bind unless the operator opts in
+# here explicitly. Explicit values only: "0"/"false" mean NO.
+ALLOW_OPEN_ENV = "APPLYGATE_ALLOW_UNAUTHENTICATED"
 
 # Per-request caller-name registry (fleet Item A4): "name:key;name:key;..."
 # — OPTIONAL, off by default (default render stays fp-only). Read PER REQUEST
@@ -1762,10 +1773,10 @@ def _build_http_app():
         *(([Route("/metrics", metrics)]) if metrics_enabled() else []),
         *http_app.routes,
     ]
-    # The API-key middleware wraps the assembled app (protected=lambda
-    # self-exempts every non-/mcp path, so the console and probes are
-    # unaffected) — built in here, not in main(), so ANY consumer of
-    # _build_http_app gets the authenticated app. OUTSIDE it sits the
+    # The API-key middleware wraps the assembled app: the ONE predicate below
+    # keys /mcp AND every /api/* data route, while the inert HTML shell (/, /ui),
+    # the health probes and /metrics stay public. Built in here, not in main(),
+    # so ANY consumer of _build_http_app gets the authenticated app. OUTSIDE it sits the
     # caller-capture middleware (fleet pattern: K8S-MCP's _Caller): it
     # resolves WHO is calling into a contextvar the hash-chained audit
     # trail attributes entries with — never gating, never logging the key.
@@ -1773,7 +1784,7 @@ def _build_http_app():
         mcp_auth.ApiKeyAuthMiddleware(
             Starlette(routes=routes, lifespan=http_app.router.lifespan_context),
             env_names=AUTH_ENV_NAMES,
-            protected=lambda p: p.startswith("/mcp"),
+            protected=lambda p: p.startswith(("/mcp", "/api")),
         )
     )
 
@@ -1821,10 +1832,23 @@ def main():
         mcp.run(transport="stdio")
         return
 
-    # LOUD: an unauthenticated write path is fine only on a laptop. The
-    # middleware passes /mcp through when no keys are configured, so a
-    # silent empty key list looks exactly like an authenticated server.
-    mcp_auth.warn_if_open("applygate-mcp", AUTH_ENV_NAMES)
+    # LOUD **and FAIL-CLOSED**: an unauthenticated write path is fine only on
+    # a laptop. The middleware passes /mcp through when no keys are configured,
+    # so a silent empty key list looks exactly like an authenticated server.
+    # The image can be run without the chart's mandatory Secret, so refuse to
+    # bind at all unless the operator opts in explicitly.
+    auth_is_open = mcp_auth.warn_if_open("applygate-mcp", AUTH_ENV_NAMES)
+    allow_open = (os.environ.get(ALLOW_OPEN_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+    if auth_is_open and not allow_open:
+        print(
+            "REFUSING to serve streamable-http: none of "
+            f"{', '.join(AUTH_ENV_NAMES)} is set, so /mcp would be OPEN. "
+            "Set the key env from a Secret (the chart wires it from a mandatory "
+            f"secretKeyRef), or set {ALLOW_OPEN_ENV}=1 to accept an open server "
+            "deliberately (local development only).",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     app = _build_http_app()
     print(f"applygate-mcp streamable-http endpoint: http://{args.host}:{args.port}/mcp", file=sys.stderr)

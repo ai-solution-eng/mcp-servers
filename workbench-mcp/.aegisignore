@@ -1,0 +1,25 @@
+# AEGIS scan scope for WORKBENCH-MCP - read by every AEGIS walker, engine and reviewer
+# (aegis core/ignore.py) from the root of the tree being scanned.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where the comment says why.
+#
+# Deliberately IN scope: src/, tests/, helm templates and values, and every dependency
+# manifest and lockfile - the SCA prong reads those.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific deployment values: helm/local/README.md says the files there
+# "must never leave this machine" - client credentials, site endpoints, cluster names,
+# tokens - and values.g2.yaml names the owner and the SE-G2 lab cluster
+# (pcai-se / pcai-se-scs05.hst.lab) and its corporate proxy. This app root has no
+# .gitignore/.dockerignore for the scan to read, so restating the scan config's
+# helm*/local/ here is what makes the exclusion travel with the repo instead of
+# depending on how the scan was created. helm/.helmignore already drops local/ from
+# the packaged chart and hardlink_config.json's helm*/local keeps it out of the mirror.
+helm/local/

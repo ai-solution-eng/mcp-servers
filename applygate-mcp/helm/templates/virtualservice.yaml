@@ -28,11 +28,13 @@ spec:
               number: {{ .Values.service.port }}
       timeout: {{ .Values.ezua.virtualService.timeout }}
     {{- if .Values.webui.enabled }}
-    # Read-only web console (/ and /ui) + its JSON API (/api/*) -> the same
-    # service. Strictly read-only: plan previews (always dry-run), resource
-    # status, audit tail, effective policy — it exposes NO apply/delete
-    # endpoints, so the gateway surface gains no mutation path. Still route
-    # it only behind real gateway auth.
+    # Web console (/ and /ui: public-but-inert shell, carries no data) + its
+    # JSON API (/api/*) -> the same service. /api/* enforces the SAME API key
+    # as /mcp (X-API-Key / Bearer), so every console data call is a 401 until
+    # the operator unlocks it. Still read-only: plan previews (always
+    # dry-run), resource status, audit tail, effective policy — NO
+    # apply/delete endpoints, so the gateway surface gains no mutation path.
+    # Gateway authn stays recommended defence-in-depth.
     - match:
         - uri:
             prefix: /

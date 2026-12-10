@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+# Workbench MCP server — persistent per-agent scratch workspaces on a PVC.
+#
+# DRAFT (2026-12-01): the shared-base variant of ./Dockerfile. Not wired into
+# any release until the pilot is verified. Diff against the live file: the
+# FROM/ENV/apt-ca-certificates/useradd/WORKDIR blocks are gone (they live in
+# mcp-fleet-base), the dependency-layer split and the import gate stay.
+#
+# BASE CONTRACT: keep this ARG default byte-equal to
+# pcai_utils/fleet_base.json .ref — change it with mcp-fleet-base/roll.sh,
+# never by hand.
+ARG BASE_IMAGE=ghcr.io/ai-solution-eng/mcp-fleet-base:py3.14.10-mcp2.3.0-fc0-r2@sha256:28e09a47b8722927c2e1f124a13761c6dc61eb2ab6c0314a979f743a9f772099
+FROM ${BASE_IMAGE}
+
+# Per-server OS packages only (the base already ships ca-certificates + tini).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
+
+# Dependency layer, keyed on the manifest ONLY — a code-only release must not
+# re-resolve dependencies. The base already provides mcp/starlette/uvicorn, so
+# this line carries ONLY what is genuinely workbench's.
+COPY pyproject.toml ./
+# Cache mount = no uv cache in the image (see mcp-fleet-base/Dockerfile).
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install "kubernetes>=29.0.0"
+
+# App code + assets. chmod is still required: COPY preserves the 0600 modes that
+# files land with on this workspace and uid 10001 must be able to read them.
+COPY src/ ./src/
+COPY mcp_auth.py ./
+COPY mcp_fleet_common/ ./mcp_fleet_common/
+COPY ui/ ./ui/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip install --no-deps . \
+ && chmod -R a+rX /app
+
+# Import gate AS THE RUNTIME USER from /tmp: a module the wheel omitted, or one
+# the runtime user cannot read, fails the BUILD instead of crash-looping the pod.
+RUN /opt/mcp-fleet/import-gate.sh "from workbench_mcp import server, webui; import mcp_auth, mcp_fleet_common, kubernetes; from importlib.metadata import version; print('workbench-mcp', version('workbench-mcp'), 'imports clean')"
+
+USER 10001:10001
+EXPOSE 9103
+CMD ["workbench-mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "9103"]

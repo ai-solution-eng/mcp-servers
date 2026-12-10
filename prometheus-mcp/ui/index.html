@@ -471,15 +471,25 @@
     color: var(--muted); margin: 1px 2px 1px 0; white-space: nowrap;
   }
   .gpu-tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .gpu-tile { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
-  .gpu-tile-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }
+  .gpu-tile { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; }
+  .gpu-tile-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 2px; }
   .gpu-tile-head b { font-family: var(--mono); font-size: 12.5px; }
   .gbar { display: flex; align-items: center; gap: 6px; margin: 4px 0; font-size: 10px; color: var(--muted); }
+  /* Flex columns do not collapse margins, so the tile's original block-flow
+     rhythm is spelled out here: head->bar 6, bar->bar 4, bar->readouts 7. */
+  .gbar + .gbar { margin-top: 0; }
   .gbar > span:first-child { width: 28px; text-transform: uppercase; letter-spacing: 0.5px; flex-shrink: 0; }
   .gbar .hbar-track { height: 10px; }
   .gbar-val { font-family: var(--mono); font-size: 11px; color: var(--text); min-width: 38px; text-align: right; }
-  .gpu-tile-foot { margin-top: 7px; font-size: 10.5px; line-height: 1.7; }
+  .gpu-tile-foot { margin-top: 3px; font-size: 10.5px; line-height: 1.7; }
   .gpu-tile-foot .warn { color: var(--red); font-weight: 700; }
+  /* Workload chips live on their own row under the readouts: inline-after-the
+     -readouts put them on a different line per tile whenever the readouts
+     happened to fill the width. Pinned to the tile bottom (flex auto margin)
+     so every chip in a row shares one baseline. */
+  .gpu-tile-wl { margin-top: auto; padding-top: 2px; font-size: 10.5px; line-height: 1.5; }
+  .gpu-tile-wl .wl-chip { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+  .gpu-domain-wl { margin-top: 8px; }
   .gbar.storage > span:first-child { width: 96px; text-transform: none; letter-spacing: 0; }
   .gbar.storage .gbar-val { min-width: 132px; }
   /* Sortable tables + deployment group banding (a lighter/darker swap when
@@ -1353,18 +1363,20 @@ function renderGpuDomains(d) {
     ).join(" ");
     let tileHtml = "";
     tiles.forEach((g) => {
+      const bits = [];
+      if (g.temp_c != null) bits.push(Math.round(g.temp_c) + "°C");
+      if (g.power_w != null) bits.push(Math.round(g.power_w) + " W");
+      if (g.nvlink_kib_s) bits.push("NVLink " + fmtBytes(g.nvlink_kib_s * 1024) + "/s");
+      if (g.xid) bits.push("<span class='warn'>XID " + g.xid + "</span>");
       tileHtml += '<div class="gpu-tile">' +
         '<div class="gpu-tile-head"><b>GPU ' + g.gpu + "</b><span class='hint'>" + esc(g.device || "") + "</span></div>" +
         gbar("util", g.util_pct, "%") +
         gbar("mem", g.mem_pct, "%") +
-        '<div class="gpu-tile-foot hint">' +
-        (g.temp_c != null ? Math.round(g.temp_c) + "°C · " : "") +
-        (g.power_w != null ? Math.round(g.power_w) + " W · " : "") +
-        (g.nvlink_kib_s ? "NVLink " + fmtBytes(g.nvlink_kib_s * 1024) + "/s · " : "") +
-        (g.xid ? "<span class='warn'>XID " + g.xid + "</span> · " : "") +
+        '<div class="gpu-tile-foot hint">' + bits.join(" · ") + "</div>" +
+        '<div class="gpu-tile-wl">' +
         (g.pod
           ? "<span class='wl-chip' title='" + esc((g.namespace ? g.namespace + "/" : "") + g.pod) + "'>" + esc(trunc(g.pod, 24)) + "</span>"
-          : "<span>idle / unattributed</span>") +
+          : "<span class='hint'>idle / unattributed</span>") +
         "</div></div>";
     });
     html += '<div class="gpu-domain">' +
@@ -1375,8 +1387,9 @@ function renderGpuDomains(d) {
       (dom.nvlink_kib_s ? " · NVLink " + fmtBytes(dom.nvlink_kib_s * 1024) + "/s" : "") +
       (dom.xid_gpus ? " · <span style='color:var(--red)'>" + dom.xid_gpus + " GPU(s) with XID</span>" : "") +
       "</div>" +
-      (wl ? "<div style='margin-bottom:8px'>" + wl + "</div>" : "") +
-      '<div class="gpu-tiles">' + tileHtml + "</div></div>";
+      '<div class="gpu-tiles">' + tileHtml + "</div>" +
+      (wl ? '<div class="gpu-domain-wl">' + wl + "</div>" : "") +
+      "</div>";
   });
   host.innerHTML = html + "</div>";
 }

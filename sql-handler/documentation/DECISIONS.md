@@ -69,3 +69,37 @@
 - **The panel shows the raw minted key once** (copyable, "store it now"
   warning); the admin credential itself lives in the page's memory only
   (X-API-Key header, never localStorage/sessionStorage).
+
+## AEGIS scan remediation (2026-12-10)
+
+- **APPROVED — scanner triage convention**: `# nosemgrep: <rule-id> — <reason>` on (or immediately
+  above) a flagged line, only for a line proven NOT exploitable; `# secret-scan:allow` remains the
+  convention for the secret engine. A real defect is fixed, never annotated away.
+- **APPROVED — DuckDB statement construction lives in `sqlquote.py`**: `SET` / relation DDL /
+  `DESCRIBE` interpolate an identifier position that cannot take a bind marker, so they are built
+  once, there, with strict identifier validation and `'`-doubling; `engine.py` builds no such
+  text. DuckDB `execute()` runs multi-statement text (verified: a quote in a configured
+  `temp_directory` created a table), so the scan's CWE-89s were live, not style nits.
+- **APPROVED — unkeyed `hash` column masks are REFUSED** at enforcement: an unkeyed digest of a
+  low-entropy value is offline-enumerable. Keying via `SQLHANDLER_MASK_HASH_SECRET` is the
+  supported path; `SQLHANDLER_MASK_HASH_ALLOW_UNKEYED=1` is the local/testing escape hatch
+  (pre-2026-12 behaviour).
+- **APPROVED — OIDC/JWKS transport policy**: https required; plain `http` only for a loopback or
+  in-cluster name, or with `SQLHANDLER_OIDC_ALLOW_INSECURE_ENDPOINTS=1`; redirects are never
+  followed; the discovery document must claim `SQLHANDLER_OIDC_ISSUER`; a configured-but-unusable
+  `REMOTE_CA_BUNDLE` refuses the fetch. The G2 in-cluster
+  `http://keycloak-headless.keycloak.svc.cluster.local:8080` JWKS keeps working (allowlisted).
+- **APPROVED — attach transport posture**: `sqlserver` requires TLS **and verifies the server
+  certificate** (`Encrypt=yes;TrustServerCertificate=no`); a `params` pair that would weaken TLS
+  is refused at parse time; `SQLHANDLER_ATTACH_ALLOW_INSECURE_TLS=1` is the single downgrade path
+  (self-signed/plaintext LOCAL-DEV only). `sqlite` attaches can be contained with
+  `SQLHANDLER_SQLITE_ROOT` (opt-in realpath containment, symlinks resolved).
+- **APPROVED — OneLake config validation**: `FABRIC_TENANT_ID` (GUID or tenant domain) and
+  `FABRIC_AUTHORITY` (bare `host[:port]`) are validated at startup, and
+  `SQLHANDLER_ONELAKE_STORAGE_OPTIONS` may NOT override the credential/endpoint keys
+  (`account_name`, `azure_tenant_id`, `azure_client_id`, `azure_client_secret`,
+  `dfs_endpoint`, `blob_endpoint`) — those come from `FABRIC_*` only.
+- **ACCEPTED RESIDUAL — the SSO session cookie carries the raw verified access token** (HttpOnly,
+  `Secure` by default, SameSite=Lax, lifetime capped by the token's own `exp`, cleared on logout).
+  Sealing it needs a new writer in `webui.py` plus the four raw-cookie assertions in
+  `tests/test_sso_flow.py`; tracked as follow-up, not silently dropped.

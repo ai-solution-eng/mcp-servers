@@ -14,7 +14,9 @@ byte-for-byte in behavior:
   substitute - audit 2026-11-12 P3);
 * the JWKS is fetched with stdlib urllib, TLS verification ALWAYS ON
   (``REMOTE_CA_BUNDLE`` may point at a platform CA bundle — a dedicated SSL
-  context trusts it, never disables verification), cached under a lock with
+  context trusts it, never disables verification; a configured-but-unusable
+  bundle REFUSES the fetch instead of silently trusting the system store,
+  AEGIS 2026-12-10 finding 50), cached under a lock with
   a TTL; the fetch itself happens OUTSIDE the lock (a module-level
   ``_jwks_fetching`` set keeps concurrent callers from stampeding, and
   nobody holds the lock across a network round-trip); a failed fetch arms a
@@ -26,6 +28,12 @@ byte-for-byte in behavior:
   cannot drive one serialized outbound fetch per request;
 * in-cluster proxy isolation: ``*.svc`` / ``*.svc.cluster.local`` /
   ``*.local`` / ``localhost`` JWKS hosts bypass any ambient proxy;
+* transport policy (AEGIS 2026-12-10 findings 38/39): the JWKS URL must be
+  https — plain http is tolerated ONLY for a loopback/in-cluster host (the
+  chart-documented in-cluster ``http://...svc`` endpoint) or under an
+  explicit ``SQLHANDLER_OIDC_ALLOW_INSECURE_ENDPOINTS`` opt-in — and HTTP
+  redirects are never followed: a 3xx would silently re-enter the network
+  at a host/scheme no policy had checked;
 * every failure returns ``None`` (fail-closed) and logs a short reason code
   at DEBUG (no token material, no per-request log spam);
 * there is deliberately NO OIDC discovery and NO caching of verification
@@ -69,6 +77,7 @@ import os
 import re
 import threading
 import time
+import urllib.request
 
 logger = logging.getLogger("sqlhandler.oidc_identity")
 
@@ -81,6 +90,10 @@ JWKS_REFRESH_ENV = "SQLHANDLER_OIDC_JWKS_REFRESH_SECONDS"
 FETCH_TIMEOUT_ENV = "SQLHANDLER_OIDC_FETCH_TIMEOUT_SECONDS"
 CLOCK_SKEW_ENV = "SQLHANDLER_OIDC_CLOCK_SKEW_SECONDS"
 FORCE_MIN_INTERVAL_ENV = "SQLHANDLER_JWKS_FORCE_MIN_INTERVAL"
+#: Opt-in for a plain-HTTP JWKS endpoint OUTSIDE the loopback/in-cluster
+#: allowlist. Off by default: an unauthenticated http JWKS lets a network
+#: attacker substitute the signing keys and mint tokens that verify.
+ALLOW_INSECURE_ENDPOINTS_ENV = "SQLHANDLER_OIDC_ALLOW_INSECURE_ENDPOINTS"
 
 DEFAULT_AUDIENCE = "ua"
 DEFAULT_IDENTITY_CLAIM = "preferred_username"
@@ -96,8 +109,9 @@ DEFAULT_FORCE_MIN_INTERVAL = 60.0
 _FALLBACK_CLAIM = "sub"
 # Down-IdP backoff: after a failed JWKS fetch, fail fast for this long.
 _NEGATIVE_TTL = 60.0
-# Response cap — a real JWKS is a few KB; anything larger is hostile.
-_JWKS_MAX_BYTES = 1_048_576
+# Response cap — a real JWKS is a few KB; anything larger is refused
+# (the read is bounded to cap+1, so a hostile body is never slurped in).
+_JWKS_MAX_BYTES = 262_144
 # JWT segments are unpadded base64url (optional trailing '=' tolerated).
 _JWT_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 
@@ -121,6 +135,81 @@ def _env_float(name: str, default: float) -> float:
 
 def _flag_set() -> bool:
     return _env_str(ENABLED_ENV).lower() in _TRUE
+
+
+_INSECURE_WARNED = False
+
+
+def _allow_insecure_endpoints() -> bool:
+    """Operator opt-in for a plain-HTTP endpoint outside the allowlist.
+
+    One loud WARNING per process the first time the escape is used: an
+    unauthenticated http JWKS lets a network attacker substitute the
+    signing keys, which is exactly what the default policy refuses.
+    """
+    global _INSECURE_WARNED
+    if _env_str(ALLOW_INSECURE_ENDPOINTS_ENV).lower() not in _TRUE:
+        return False
+    if not _INSECURE_WARNED:
+        _INSECURE_WARNED = True
+        logger.warning(
+            "%s=1 — plain-HTTP OIDC endpoints are permitted: the JWKS can be "
+            "sniffed or substituted on the network",
+            ALLOW_INSECURE_ENDPOINTS_ENV,
+        )
+    return True
+
+
+def _is_local_host(host: str) -> bool:
+    """Loopback literals + the in-cluster name shapes the chart documents.
+
+    Name-only on purpose (NO DNS resolution): the transport policy must not
+    be steerable by whoever answers DNS for an otherwise-public name. The
+    in-cluster shapes are the ones ``helm/values.yaml`` documents for an
+    ``http://...svc`` Keycloak JWKS endpoint.
+    """
+    import ipaddress
+
+    host = (host or "").strip().lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith((".svc", ".svc.cluster.local", ".local")):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def transport_allowed(url: str) -> bool:
+    """Transport policy for every endpoint whose content we trust.
+
+    https is REQUIRED. Plain http is tolerated ONLY for a loopback or
+    in-cluster host (the chart's documented ``http://...svc`` in-cluster
+    JWKS) or under the explicit ``SQLHANDLER_OIDC_ALLOW_INSECURE_ENDPOINTS``
+    opt-in. Otherwise an unauthenticated http JWKS lets a network attacker
+    substitute signing keys and mint tokens that verify (AEGIS 2026-12-10
+    finding 38). ``oidc_sso`` carries the same policy for its endpoints.
+    """
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(str(url or ""))
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        return True
+    if scheme != "http":
+        return False
+    return _is_local_host(parsed.hostname or "") or _allow_insecure_endpoints()
+
+
+def _endpoint_label(url: str) -> str:
+    """``scheme://host[:port]`` for a log/error line — never the userinfo/path."""
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(str(url or ""))
+    host = parsed.hostname or ""
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme or '(none)'}://{host}{port}" if host else (parsed.scheme or "(none)")
 
 
 def oidc_enabled() -> bool:
@@ -238,6 +327,54 @@ _jwks_fetching: set[str] = set()
 _forced_refetch_at: dict[str, float] = {}
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect (AEGIS 2026-12-10 finding 39).
+
+    The JWKS URL is a trust anchor. urllib's default opener follows 3xx
+    redirects, so a compromised/attacker-influenced endpoint could bounce
+    the fetch to ``http://169.254.169.254/`` or an in-cluster service — a
+    host the transport/proxy policy never saw. Returning None makes the 3xx
+    surface as an HTTPError, which the caller treats as a failed fetch.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _ssl_context_for(ca_bundle: str):
+    """A verified SSL context trusting ONLY *ca_bundle*; refuses to fall back.
+
+    A configured-but-unusable bundle used to be swallowed and the fetch
+    continued against the system trust store, silently dropping the
+    operator's pinning (AEGIS 2026-12-10 finding 50): a private-CA
+    deployment then accepts any publicly-issued certificate for the issuer
+    host. Refusing is the fail-closed behaviour this module already promises.
+    """
+    import ssl
+
+    try:
+        return ssl.create_default_context(cafile=ca_bundle)
+    except Exception as exc:
+        raise RuntimeError(
+            f"REMOTE_CA_BUNDLE {ca_bundle!r} could not be loaded "
+            f"({type(exc).__name__}: {exc}) — refusing the fetch instead of "
+            "silently trusting the system store"
+        ) from exc
+
+
+def _read_capped(resp, limit: int) -> bytes:
+    """Read at most *limit* bytes; refuse a larger body (no silent truncation).
+
+    ``HTTPResponse.read(n)`` caps the bytes read, but a body truncated by
+    the OLD cap only surfaced later as a generic JSON/parse failure; reading
+    cap+1 detects the oversize case explicitly (AEGIS 2026-12-10 finding 58).
+    """
+    body = resp.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError(f"response body exceeds the {limit}-byte cap")
+    return body
+
+
 def _fetch_jwks(url: str, timeout: float) -> dict[str, tuple[int, int]]:
     """Fetch + parse the JWKS into ``{kid: (n, e)}`` (raises on failure).
 
@@ -246,32 +383,30 @@ def _fetch_jwks(url: str, timeout: float) -> dict[str, tuple[int, int]]:
     dedicated SSL context — the D22 hotfix pattern from RAG's oidc_sso — so
     the EXTERNAL https issuer URL (e.g. the ezaf-gateway front) becomes
     usable from the pod, not just the in-cluster plain-HTTP endpoint.
+    The transport policy (:func:`transport_allowed`) is enforced BEFORE any
+    request is built, and redirects are refused.
     """
-    import ssl
     import urllib.parse
-    import urllib.request
 
+    if not transport_allowed(url):
+        raise ValueError(
+            f"JWKS URL refused ({_endpoint_label(url)}): https is required except for a "
+            f"loopback/in-cluster host or {ALLOW_INSECURE_ENDPOINTS_ENV}=1"
+        )
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "sqlhandler"})
-    handlers: list[urllib.request.BaseHandler] = []
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
     ca_bundle = os.environ.get("REMOTE_CA_BUNDLE", "").strip()
-    if url.lower().startswith("https://") and ca_bundle and os.path.exists(ca_bundle):
-        try:
-            handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=ca_bundle)))
-        except Exception:
-            pass  # unusable bundle -> default verification (fail closed as usual)
+    if url.lower().startswith("https://") and ca_bundle:
+        handlers.append(urllib.request.HTTPSHandler(context=_ssl_context_for(ca_bundle)))
     host = urllib.parse.urlparse(url).hostname or ""
-    if host.endswith((".svc", ".svc.cluster.local", ".local")) or host == "localhost":
-        # in-cluster: never route through an ambient proxy
+    if _is_local_host(host):
+        # in-cluster/loopback: never route through an ambient proxy
         handlers.insert(0, urllib.request.ProxyHandler({}))
-    if handlers:
-        # build_opener takes handlers POSITIONALLY (*handlers) — the handlers=
-        # kwarg raised TypeError on every fetch, killing the OIDC rung when
-        # REMOTE_CA_BUNDLE is set (the same live G2 bug RAG hit 2026-10-02).
-        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read(_JWKS_MAX_BYTES).decode("utf-8"))
-    else:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read(_JWKS_MAX_BYTES).decode("utf-8"))
+    # build_opener takes handlers POSITIONALLY (*handlers) — the handlers=
+    # kwarg raised TypeError on every fetch, killing the OIDC rung when
+    # REMOTE_CA_BUNDLE is set (the same live G2 bug RAG hit 2026-10-02).
+    with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
+        payload = json.loads(_read_capped(resp, _JWKS_MAX_BYTES).decode("utf-8"))
     if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
         raise TypeError("JWKS payload is not a {keys: [...]} document")
     keys: dict[str, tuple[int, int]] = {}

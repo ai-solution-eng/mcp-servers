@@ -211,9 +211,21 @@ class BrowserClient:
             context = await self._browser.new_context(ignore_https_errors=self.ignore_cert_errors)
             page = await context.new_page()
             try:
-                if self.block_resources:
-                    await context.route("**/*", self._route_filter)
+                # The route filter is the mid-render SSRF guard (redirects,
+                # iframes and subresources toward pod-local space), NOT an
+                # image-blocking optimization: install it unconditionally.
+                # Gating it on BROWSER_BLOCK_RESOURCES=false silently removed
+                # the guard; only the resource-type blocking below stays
+                # conditional on that (performance) knob.
+                await context.route("**/*", self._route_filter)
                 response = await page.goto(url, wait_until="domcontentloaded", timeout=self.navigation_timeout_ms)
+                # Redirect belt-and-braces: a navigation that LANDED in blocked
+                # space must not hand its body back. Playwright cannot
+                # re-validate a server-side redirect hop before it is sent, so
+                # this prevents disclosure of the pod-local response, not the
+                # request itself.
+                if url_policy.is_pod_local_url(page.url):
+                    raise BrowserError(f"SSRF policy blocked a redirect to {page.url}")
                 # Give SPA frameworks a moment to hydrate; fixed and bounded
                 # (networkidle hangs on long-polling pages).
                 if self.extra_wait_ms > 0:
@@ -242,6 +254,9 @@ class BrowserClient:
                 )
             except BrowserUnavailable:
                 raise
+            except BrowserError:
+                # Our own policy refusal — already the right type and message.
+                raise
             except Exception as e:
                 # A navigation timeout / crashed tab is a render failure,
                 # not an availability problem.
@@ -256,12 +271,25 @@ class BrowserClient:
         """Per-request guard: pod-local/loopback/metadata targets are aborted
         outright (redirect targets, iframes and subresources included — the
         pre-goto validation only saw the first URL), then the usual
-        image/media/font blocking applies."""
+        image/media/font blocking applies.
+
+        Document requests additionally get a resolved-IP check: the name-only
+        test above cannot see a public hostname that now resolves into
+        pod-local space (DNS rebinding), and ``page.goto`` runs its own DNS —
+        the PinnedUrl validated before the navigation is not the address the
+        browser connects to. One resolution per FRAME (not per subresource),
+        off the event loop; failing closed is deliberate."""
         try:
             if url_policy.is_pod_local_url(route.request.url):
                 await route.abort()
                 return
-            if route.request.resource_type in ("image", "media", "font"):
+            if route.request.resource_type == "document":
+                try:
+                    await url_policy.validate_fetch_url_async(route.request.url, for_browser=True)
+                except url_policy.UrlPolicyError:
+                    await route.abort()
+                    return
+            if self.block_resources and route.request.resource_type in ("image", "media", "font"):
                 await route.abort()
             else:
                 await route.continue_()

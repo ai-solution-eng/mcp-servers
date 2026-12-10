@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -36,6 +37,48 @@ from .provider import DataProvider, LakehouseError, TableInfo, _validate_snapsho
 logger = logging.getLogger("sqlhandler.onelake")
 
 _DELTA_LOG = "_delta_log"
+
+# FABRIC_TENANT_ID is one path segment of the AAD token endpoint and
+# FABRIC_AUTHORITY is the host every DFS request (and the storage bearer
+# token) is sent to. Both are operator configuration — same trust as the
+# credentials themselves — but they are validated as bare URL parts anyway:
+# a stray '/', '?', '#' or '@' must never turn into another path, query or
+# host on a request that carries the client secret (AEGIS-LLM-003) or the
+# bearer token (AEGIS-LLM-005).
+_TENANT_ID_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
+_AUTHORITY_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?")
+
+# Keys SQLHANDLER_ONELAKE_STORAGE_OPTIONS must NOT override: they own the
+# endpoint and the service principal, so an operator JSON blob (or anything
+# able to inject that env) cannot point the delta-rs client — and the SP
+# credential it authenticates with — at another host (AEGIS-LLM-002).
+_LOCKED_STORAGE_OPTION_KEYS = frozenset(
+    {
+        "account_name",
+        "azure_tenant_id",
+        "azure_client_id",
+        "azure_client_secret",
+        "dfs_endpoint",
+        "blob_endpoint",
+    }
+)
+
+
+def _scrub(text: str, *secrets: str) -> str:
+    """Replace every secret occurrence in ``text`` with '***' (adls.py pattern).
+
+    The SP secret is a legitimate member of the delta-rs storage-options dict —
+    that dict IS the authentication mechanism — but it must never appear in an
+    error string or a log line, and delta-rs/pyarrow errors can echo the
+    options they were handed. Best-effort by design (a URL-encoded shape slips
+    past a literal replace); the primary containment is that the secret never
+    rides in a URI this module builds.
+    """
+    for secret in secrets:
+        if secret and secret in text:
+            text = text.replace(secret, "***")
+    return text
+
 
 # Schema directories are listed concurrently in list_tables (one DFS call
 # each); cap the fan-out so a lake with hundreds of schemas doesn't open
@@ -74,6 +117,20 @@ class OneLakeProvider(DataProvider):
                 "FABRIC_WORKSPACE_ID + FABRIC_LAKEHOUSE_ID."
             )
         self.config = config
+        # Fail fast on a config value that could rewrite the request target:
+        # tenant_id is interpolated into the token-endpoint URL and
+        # fabric_authority is the host every DFS call (and the bearer token)
+        # goes to, so neither may carry path/query/host characters.
+        if not _TENANT_ID_RE.fullmatch(config.tenant_id):
+            raise LakehouseError(
+                f"FABRIC_TENANT_ID {config.tenant_id!r} is not a GUID or tenant domain "
+                "(allowed: letters, digits, '.', '-'; no '/', '?', '#', '@')"
+            )
+        if not _AUTHORITY_RE.fullmatch(config.fabric_authority):
+            raise LakehouseError(
+                f"FABRIC_AUTHORITY {config.fabric_authority!r} is not a bare hostname "
+                "(allowed: 'host' or 'host:port' — no scheme, path or query)"
+            )
         self._token: str | None = None
         self._token_expires_at: float = 0.0
         self._token_lock = threading.Lock()
@@ -113,7 +170,10 @@ class OneLakeProvider(DataProvider):
                 "grant_type": "client_credentials",
             }
         ).encode()
+        # tenant_id cannot rewrite the request target: __init__ validated it as
+        # a GUID or tenant domain (no '/', '?', '#' or '@').
         req = urllib.request.Request(
+            # nosemgrep: AEGIS-LLM-003 — tenant_id is GUID/domain-validated in __init__
             f"https://login.microsoftonline.com/{self.config.tenant_id}/oauth2/v2.0/token",
             data=body,
             method="POST",
@@ -125,7 +185,10 @@ class OneLakeProvider(DataProvider):
                     payload = json.loads(resp.read())
                 token = payload.get("access_token")
                 if not token:
-                    raise LakehouseError(f"No access_token in token response: {payload}")
+                    raise LakehouseError(
+                        "No access_token in token response: "
+                        f"{_scrub(str(payload), self.config.client_secret)}"
+                    )
                 self._token = token
                 expires_in = int(payload.get("expires_in", 3600) or 3600)
                 self._token_expires_at = time.time() + expires_in
@@ -144,7 +207,9 @@ class OneLakeProvider(DataProvider):
         # serving with it rather than failing every request.
         if self._token and self._token_expires_at > time.time():
             return self._token
-        raise LakehouseError(f"OneLake token acquisition failed: {last_err}") from last_err
+        raise LakehouseError(
+            f"OneLake token acquisition failed: {_scrub(str(last_err), self.config.client_secret)}"
+        ) from last_err
 
     # ------------------------------------------------------------ addressing
     @property
@@ -215,7 +280,12 @@ class OneLakeProvider(DataProvider):
         truncated, and refreshes a rejected bearer token (HTTP 401) once
         before surfacing an error.
         """
-        url = f"https://{self.config.fabric_authority}/{self._workspace}/{path}?recursive=false&resource=filesystem"
+        # The path comes from lake listings (schema/table folder names), so it
+        # is NOT trusted: percent-encode it so a directory named
+        # 'x?resource=blob' or 'x#frag' cannot rewrite this request's query.
+        base = f"https://{self.config.fabric_authority}/{self._workspace}"
+        # nosemgrep: AEGIS-LLM-004 — path is percent-encoded on this line
+        url = f"{base}/{urllib.parse.quote(path, safe='/')}?recursive=false&resource=filesystem"
         paths: list[dict] = []
         continuation: str | None = None
         refreshed_auth = False
@@ -224,6 +294,10 @@ class OneLakeProvider(DataProvider):
             full_url = url
             if continuation:
                 full_url += f"&continuation={urllib.parse.quote(continuation)}"
+            # The bearer token only ever goes to FABRIC_AUTHORITY: operator
+            # config (same trust as the credential itself) validated as a bare
+            # hostname in __init__, never caller- or lake-derived.
+            # nosemgrep: AEGIS-LLM-005 — host is validated operator config
             req = urllib.request.Request(full_url, headers={"Authorization": f"Bearer {token}"})
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
@@ -236,7 +310,9 @@ class OneLakeProvider(DataProvider):
                     continue
                 raise LakehouseError(f"DFS list of {path} failed: HTTP {exc.code}") from exc
             except Exception as exc:
-                raise LakehouseError(f"DFS list of {path} failed: {exc}") from exc
+                raise LakehouseError(
+                    f"DFS list of {path} failed: {_scrub(str(exc), self.config.client_secret)}"
+                ) from exc
             paths.extend(payload.get("paths", []))
             continuation = payload.get("continuation")
             if not continuation:
@@ -316,14 +392,21 @@ class OneLakeProvider(DataProvider):
                 return DeltaTableCls(uri, storage_options=self._storage_options())
             return DeltaTableCls(uri, version=version, storage_options=self._storage_options())
         except Exception as exc:
-            raise LakehouseError(f"Could not open Delta table {info.path!r}: {exc}") from exc
+            # Never echo the SP secret: delta-rs/pyarrow errors can quote the
+            # storage options they were handed.
+            raise LakehouseError(
+                f"Could not open Delta table {info.path!r}: {_scrub(str(exc), self.config.client_secret)}"
+            ) from exc
 
     def _storage_options(self) -> dict:
         """Storage options for deltalake (OneLake account + SP creds).
 
         ``SQLHANDLER_ONELAKE_STORAGE_OPTIONS`` (a JSON object) is merged on
         top, so operators can tune the delta-rs object-client (retries,
-        timeouts, connection behavior) without code changes. Malformed JSON
+        timeouts, connection behavior) without code changes. It may NOT
+        override the credential/endpoint keys (``_LOCKED_STORAGE_OPTION_KEYS``):
+        those are owned by FABRIC_* config, so an env override cannot redirect
+        data reads — and the SP credential — at another host. Malformed JSON
         is an operator config error and fails loudly (same philosophy as
         ATTACH).
         """
@@ -331,6 +414,10 @@ class OneLakeProvider(DataProvider):
             "account_name": "onelake",
             "azure_tenant_id": self.config.tenant_id,
             "azure_client_id": self.config.client_id,
+            # delta-rs authenticates the service principal from this dict (that
+            # IS the auth mechanism); it is never logged, and every error text
+            # that could quote the options is scrubbed by _scrub above.
+            # nosemgrep: AEGIS-LLM-001 — required by delta-rs; never logged, scrub-on-error
             "azure_client_secret": self.config.client_secret,
             "dfs_endpoint": self.config.fabric_authority,
             "blob_endpoint": self.config.fabric_authority.replace("dfs", "blob"),
@@ -341,9 +428,20 @@ class OneLakeProvider(DataProvider):
                 extra = json.loads(raw)
                 if not isinstance(extra, dict):
                     raise ValueError("must be a JSON object")  # noqa: TRY004
-                options.update(extra)
             except Exception as exc:
-                raise LakehouseError(f"SQLHANDLER_ONELAKE_STORAGE_OPTIONS is not valid JSON options: {exc}") from exc
+                raise LakehouseError(
+                    "SQLHANDLER_ONELAKE_STORAGE_OPTIONS is not valid JSON options: "
+                    f"{_scrub(str(exc), self.config.client_secret)}"
+                ) from exc
+            locked = sorted(_LOCKED_STORAGE_OPTION_KEYS & set(extra))
+            if locked:
+                raise LakehouseError(
+                    "SQLHANDLER_ONELAKE_STORAGE_OPTIONS may not override "
+                    f"{', '.join(locked)}; credentials and endpoints come from "
+                    "FABRIC_* configuration only"
+                )
+            # nosemgrep: AEGIS-LLM-002 — credential/endpoint keys are refused above
+            options.update(extra)
         return options
 
     def open_dataset(self, info: TableInfo, version: int | None = None):
@@ -367,7 +465,9 @@ class OneLakeProvider(DataProvider):
                 return dt.to_pyarrow_dataset()
             return dt.to_pyarrow_dataset(filesystem=fs)
         except Exception as exc:
-            raise LakehouseError(f"Could not open Delta dataset {info.path!r}: {exc}") from exc
+            raise LakehouseError(
+                f"Could not open Delta dataset {info.path!r}: {_scrub(str(exc), self.config.client_secret)}"
+            ) from exc
 
     def _delta_data_fs(self, dt, info: TableInfo, version: int | None):
         """The block-cache-wrapped filesystem for Delta data-file reads, or None.
@@ -414,8 +514,12 @@ class OneLakeProvider(DataProvider):
                 purpose=f"onelake:{info.path}",
                 scope=f"delta-v{snapshot}",
             )
-        except Exception:
-            logger.warning("OneLake block-cache wrap failed; reading uncached", exc_info=True)
+        except Exception as exc:
+            # No exc_info: the traceback would re-print an unscrubbed message.
+            logger.warning(
+                "OneLake block-cache wrap failed; reading uncached: %s",
+                _scrub(str(exc), self.config.client_secret),
+            )
             return None
 
     @staticmethod

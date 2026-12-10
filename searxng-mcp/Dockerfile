@@ -33,7 +33,7 @@ RUN apt-get update \
 # rendering is simply unavailable and fetch_content degrades to plain HTTP.
 COPY pyproject.toml ./
 RUN uv pip install --system \
-        "httpx2>=2.12.0" "mcp>=2.0.0" "starlette>=0.37.0" "uvicorn>=0.27.0" \
+        "httpx2>=2.12.0" "mcp>=2.0.0" "starlette>=0.40.0" "uvicorn>=0.27.0" \
         "brotli>=1.1.0" "trafilatura>=2.0.0" "beautifulsoup4>=4.12.0" \
         "html2text>=2024.2.26" "curl_cffi>=0.9.0" \
         "playwright>=1.49"

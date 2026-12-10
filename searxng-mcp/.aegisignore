@@ -1,0 +1,23 @@
+# AEGIS scan scope for searxng_mcp - read by every AEGIS walker, engine and reviewer
+# (aegis core/ignore.py) from the root of the tree being scanned; this app dir is its
+# own scan root, so no monorepo-root ignore file applies here.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where the comment says why.
+#
+# Deliberately IN scope: src/, browser/, documentation/, helm templates + values, the
+# fleet dev tooling, and every manifest and lockfile - the SCA prong reads those.
+# Syntax: gitignore subset - trailing slash = dirs only, leading slash anchors,
+# '*'/'?' stay in one segment, '**' crosses slashes, '!' re-includes, last wins.
+
+# Live, cluster-specific deployment values - the one fleet restatement done on purpose.
+# helm/local/ is this site's live values (values.g2.yaml, values.hosted-trial.yaml):
+# the rendered ${DOMAIN_NAME} endpoint, existingSecret names, and the HPE-network
+# disabled-engine list. helm/.helmignore keeps local/ out of the chart package and
+# hardlink_config.json keeps it out of the public mirror. The scan config already passes
+# helm*/local/ and .dockerignore drops it from the build context, but restating it here
+# makes the scope travel with the repo instead of depending on how a scan was created.
+helm*/local/

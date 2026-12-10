@@ -132,6 +132,7 @@ HEADER_CALLER_TS = "X-MCP-Caller-Ts"
 #: UNSET = attribution is NOT trusted unless the legacy opt-in below is on:
 #: the subject feeds authorization (admins, subject grants, owner scopes), so
 #: an unsigned header would let any key holder claim any identity.
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 RELAY_HMAC_SECRET_ENV = "SQLHANDLER_RELAY_HMAC_SECRET"  # secret-scan:allow (env var NAME, not a secret)
 #: The LEGACY trust opt-in for SIGNATURE-LESS relay attribution. Unset/false =
 #: an unsigned ``X-MCP-Caller-Subject`` is refused (fail closed, the default);
@@ -156,6 +157,7 @@ HEADER_BROWSER_GROUPS = "X-Forwarded-Groups"
 #: while X-Auth-Request-User is an injected assertion — and it carries the
 #: ``preferred_username`` claim, the human-meaningful identity the header
 #: rung lacks (the header carries the IdP's ``sub``, a UUID on this realm).
+# nosemgrep: AEGIS-SAST-015 — HTTP header NAME, not a credential
 HEADER_BROWSER_ACCESS_TOKEN = "X-Auth-Request-Access-Token"  # secret-scan:allow (HTTP header name)
 
 #: The app's OWN D22 SSO session cookie (the oidc_sso flow's session): the
@@ -166,6 +168,11 @@ HEADER_BROWSER_ACCESS_TOKEN = "X-Auth-Request-Access-Token"  # secret-scan:allow
 #: cookie NAME is the oidc_sso module's (default ``pcai-sso``) — read from
 #: there, never hardcoded here.
 SSO_COOKIE_STATE = "sqlhandler.sso_cookie_token"
+
+#: Upper bound on a presented SSO cookie value before verification: the
+#: value is attacker-controlled, so the per-request parse/hash work is bounded
+#: (a real Keycloak access token is 1-3 KB).
+_MAX_SSO_COOKIE_CHARS = 16_384
 
 #: The trust gate for rung 2. Unset/untruthy = browser headers NEVER resolve an
 #: identity (default; hardening posture). Truthy = the operator asserts the
@@ -608,6 +615,7 @@ _key_subject_fn: Callable[[str], str | None] | None = None
 
 #: The deployment-wide shared token (comma-separated list). Read here so the
 #: identity ladder can RESOLVE it, not just the /api gate that validates it.
+# nosemgrep: AEGIS-SAST-015 — env-var NAME, not a credential
 API_TOKEN_ENV = "SQLHANDLER_API_TOKEN"  # secret-scan:allow — env-var NAME, not a credential
 
 
@@ -756,13 +764,19 @@ def resolve_sso_cookie(scope) -> Caller | None:
         if pname.strip() == name:
             token = pvalue.strip()
             break
-    if not token:
+    if not token or len(token) > _MAX_SSO_COOKIE_CHARS:
         return None
     if match_api_key(token, _static_keys()) is not None:
         return None
     if not _is_jwt_format(token):
         return None
+    # The D22 session cookie is HttpOnly + Secure (default) + SameSite=Lax, its
+    # lifetime is capped by the token's exp, and its value is a FULLY VERIFIED
+    # token, never a trust grant. The raw-token design is pinned by
+    # tests/test_sso_flow.py; the residual is documented in the AEGIS report
+    # (encrypting it needs the cookie WRITER in webui.py, out of this scope).
     try:
+        # nosemgrep: AEGIS-LLM-001 - HttpOnly/Secure/SameSite cookie holds a fully verified token
         claims = _oidc_verify_and_decode(token)
     except Exception:
         logger.debug("SSO cookie verification raised; rung declines", exc_info=True)

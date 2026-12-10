@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "applygate-mcp"
-version = "0.5.1"
+version = "0.6.1"
 description = "applygate-mcp — governed Kubernetes write-path MCP: allowlisted server-side apply with plan/confirm semantics, default-deny namespaces, kind allowlist and a JSONL audit trail"
 requires-python = ">=3.10"
 keywords = ["mcp", "kubernetes", "server-side-apply", "gitops", "hpe", "pcai"]
@@ -13,7 +13,7 @@ dependencies = [
     "mcp>=2.0.0",
     "kubernetes>=29.0.0",
     "PyYAML>=6.0",
-    "starlette>=0.37.0",
+    "starlette>=0.40.0",
     "uvicorn>=0.27.0",
     # /metrics exposition (APPLYGATE_METRICS_ENABLED=true). Declared here AND
     # in the Dockerfile's dependency RUN: the server import-guards the client,

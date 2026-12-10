@@ -26,6 +26,23 @@ sys.path.insert(0, _REPO_ROOT)
 os.environ["APPLYGATE_ALLOWED_NAMESPACES"] = "team-a"
 os.environ["APPLYGATE_AUDIT_FILE"] = os.path.join(tempfile.mkdtemp(prefix="applygate-smoke-"), "audit.jsonl")
 
+# Optional API key. The harness runs in dev mode (no key exported => the
+# server is OPEN) so keyless runs keep working; but the console's /api/*
+# routes and /mcp are keyed when a key IS configured, so every request below
+# carries it. This is the same env var the server itself reads.
+_API_KEY = (os.environ.get("APPLYGATE_API_KEYS") or os.environ.get("MCP_API_KEYS") or "").split(",")[0].strip()
+
+
+def _headers(extra=None):
+    h = dict(extra or {})
+    if _API_KEY:
+        h["X-API-Key"] = _API_KEY
+    return h
+
+
+def _get(url):
+    return urllib.request.urlopen(urllib.request.Request(url, headers=_headers()))
+
 from applygate_mcp import server  # noqa: E402
 
 
@@ -118,22 +135,22 @@ def _http_checks():
     ui = urllib.request.urlopen("http://127.0.0.1:9189/").read().decode()
     print("[http] / renders:", len(ui), "bytes")
     assert "ApplyGate MCP" in ui and "Read-only console" in ui
-    st = json.loads(urllib.request.urlopen("http://127.0.0.1:9189/api/status").read())
+    st = json.loads(_get("http://127.0.0.1:9189/api/status").read())
     print("[http] /api/status:", st["namespaces_enabled"], st["policy"]["allowed_namespaces"])
     assert st["namespaces_enabled"] is True
     plan = urllib.request.Request(
         "http://127.0.0.1:9189/api/plan",
         data=json.dumps({"namespace": "team-a", "manifest": MANIFEST}).encode(),
-        headers={"Content-Type": "application/json"},
+        headers=_headers({"Content-Type": "application/json"}),
     )
     plan = json.loads(urllib.request.urlopen(plan).read())
     print("[http] /api/plan dry-run ok:", plan["ok"] is True and plan["dry_run"] is True)
     assert plan["dry_run"] is True and plan["summary"]["ok"] == 1
-    audit = json.loads(urllib.request.urlopen("http://127.0.0.1:9189/api/audit?lines=5").read())
+    audit = json.loads(_get("http://127.0.0.1:9189/api/audit?lines=5").read())
     print("[http] /api/audit:", audit["n_total"], "line(s)")
     assert audit["n_shown"] >= 1
     try:
-        urllib.request.urlopen("http://127.0.0.1:9189/api/audit?file=/etc/passwd")
+        _get("http://127.0.0.1:9189/api/audit?file=/etc/passwd")
         raise AssertionError("path traversal must be refused")
     except urllib.error.HTTPError as e:
         assert e.code == 400
@@ -143,7 +160,7 @@ def _http_checks():
         req = urllib.request.Request(
             "http://127.0.0.1:9189/mcp",
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            headers=_headers({"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}),
         )
         return json.loads(urllib.request.urlopen(req, timeout=10).read())
 

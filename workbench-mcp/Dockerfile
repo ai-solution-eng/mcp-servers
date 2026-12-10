@@ -25,7 +25,7 @@ RUN apt-get update \
 # for the image (executor dispatch), never imported at server startup.
 COPY pyproject.toml ./
 
-RUN uv pip install --system "mcp>=2.0.0" "starlette>=0.37.0" "uvicorn>=0.27.0" "kubernetes>=29.0.0"
+RUN uv pip install --system "mcp>=2.0.0" "starlette>=0.40.0" "uvicorn>=0.27.0" "kubernetes>=29.0.0"
 
 # App code + assets (cheap layers, keyed on the source files themselves).
 # The src layout ships as a whole: src/workbench_mcp/ is the package the

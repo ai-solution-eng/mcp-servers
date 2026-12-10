@@ -1,0 +1,33 @@
+# AEGIS scan scope for applygate-mcp - read by every AEGIS walker, engine and
+# reviewer (aegis core/ignore.py) from the root of the tree being scanned. The root
+# here is this app directory: applygate_mcp is scanned on its own (own Dockerfile,
+# own helm chart, own automation.sh), so no monorepo-root ignore file reaches it.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where the comment says why.
+#
+# Deliberately IN scope: src/, tests/, helm templates + values + values-examples,
+# documentation/, the dev tooling this repo owns (hardlinker.py, bump_version.sh,
+# prune_charts.py) and every dependency manifest and lockfile - SCA reads those.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific deployment values: the real g2 and hosted-trial site values
+# plus per-user RBAC bootstrap dumps (helm/local/, written by operators, never
+# packaged - see helm/values-examples/README.md). This is the fleet helm*/local/
+# convention; the scan config passes it and .dockerignore hides it, and the rule is
+# restated deliberately so the exclusion travels with the repo rather than depending
+# on either of those two things. Not dead: tar does keep the directory.
+helm*/local/
+
+# The one non-source file the archive carries: a 474x355 stock photo of HELM
+# stationery (17 KB JPEG). No file in this tree references it and it is never copied
+# into the image (the Dockerfile copies src/, mcp_auth.py and ui/ only); the default
+# intake does not pass --slim, so without this rule it would ride along to every
+# engine. A JPEG has no code for SAST and no package for SCA to read.
+applygate.jpg

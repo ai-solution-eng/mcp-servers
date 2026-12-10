@@ -78,6 +78,7 @@ import logging
 import os
 import sys
 import traceback
+from urllib.parse import urlsplit, urlunsplit
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
@@ -179,15 +180,36 @@ fetcher = WebContentFetcher(
     insecure_tls_fallback=FETCH_TLS_INSECURE_FALLBACK,
 )
 
+
+def _redacted_proxy(value: str) -> str:
+    """Proxy URL with any userinfo masked.
+
+    The startup banner prints the egress configuration for diagnosability, and
+    a corporate proxy URL may carry credentials (``http://user:pass@proxy``):
+    those must never reach the container log (credential disclosure). A URL
+    with no userinfo is returned unchanged, byte for byte.
+    """
+    try:
+        parts = urlsplit(value)
+        if not (parts.username or parts.password):
+            return value
+        netloc = f"***:***@{parts.hostname or ''}" + (f":{parts.port}" if parts.port else "")
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        return "<set, unparsable>"
+
+
+def _log_proxy_env() -> None:
+    """Startup banner: which proxy endpoint egress will use (credentials redacted)."""
+    for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        val = os.environ.get(var, "")
+        print(f"  {var}={_redacted_proxy(val) if val else '<not set>'}", file=sys.stderr)
+
+
 print("SearXNG MCP Server initialized:", file=sys.stderr)
 print(f"  SearXNG URL: {SEARXNG_URL}", file=sys.stderr)
 print(f"  Default Language: {SEARXNG_LANGUAGE}", file=sys.stderr)
-for var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-    val = os.environ.get(var, "")
-    if val:
-        print(f"  {var}={val}", file=sys.stderr)
-    else:
-        print(f"  {var}=<not set>", file=sys.stderr)
+_log_proxy_env()
 
 
 @mcp.tool(
