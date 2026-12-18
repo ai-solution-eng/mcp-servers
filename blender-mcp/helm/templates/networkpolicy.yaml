@@ -1,0 +1,92 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $probeCidrs := .Values.networkPolicy.probeCidrs | default list }}
+{{- if and (has "0.0.0.0/0" $probeCidrs) (not .Values.networkPolicy.probeExceptCidrs) }}
+{{- fail "networkPolicy.probeCidrs must not include 0.0.0.0/0 without probeExceptCidrs — that would admit every source to the MCP port; use per-node /32 probeCidrs or carve out the pod CIDR in probeExceptCidrs." }}
+{{- end }}
+# NetworkPolicy — the MCP network zone. ADDITIVE and OFF by default
+# (networkPolicy.enabled, default false): the DEFAULT render is byte-identical
+# to the baseline. Once enabled, this policy DEFAULT-DENIES all ingress to the
+# MCP pods and admits ONLY the listed sources — a real posture, not a no-op.
+#
+# SCOPE: INGRESS only — who may call this MCP. Egress is intentionally NOT
+# restricted: the default Blender pod needs no egress, and a wrong egress
+# baseline would break sidecar or sidecar-image behaviour silently.
+#
+# The addon socket on 127.0.0.1:9876 is pod-loopback and is NEVER a rule
+# here: the only network port this policy opens is the MCP Service port 9104.
+#
+# Kubelet probes / kubectl port-forward originate at the NODE: no
+# pod/namespace selector can match them, so the probe relief is an ipBlock
+# allowance (probeCidrs) with the pod CIDR carved back out
+# (probeExceptCidrs) so cross-namespace pod traffic stays governed by the
+# rules above. NEVER 0.0.0.0/0 with an empty probeExceptCidrs — the render
+# fails on that combination.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Values.deployment.name }}-netpol
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.deployment.appName }}
+    "hpe-ezua/type": vendor-service
+    "hpe-ezua/app": {{ .Chart.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app: {{ .Values.deployment.appName }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # (i) Same-namespace callers (co-deployed ops tooling / relay pods).
+    {{- if .Values.networkPolicy.sameNamespace }}
+    - from:
+        - podSelector: {}
+      ports:
+        - port: {{ .Values.service.port }}
+          protocol: TCP
+    {{- end }}
+    # (ii) The MCP network zone: authorized client namespaces — the callers
+    #      listed in networkPolicy.authorizedClients.namespaces (the LLM
+    #      gateway's relay namespace, agentic frontends' namespaces, ...).
+    #      L3 trust: an allowed namespace admits ANY pod in it (workload
+    #      identity requires mesh injection + a workload AuthorizationPolicy).
+    {{- with .Values.networkPolicy.authorizedClients.namespaces }}
+    - from:
+        {{- range . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      ports:
+        - port: {{ $.Values.service.port }}
+          protocol: TCP
+    {{- end }}
+    # (iii) ezaf-gateway pods — the ezua VirtualService path. The live edge
+    #       pods carry app=istio-ingressgateway (ezaf-gateway is the Gateway
+    #       CR NAME, not a pod label).
+    {{- if .Values.networkPolicy.allowEzafGatewayIngress }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.ingressGatewayNamespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.ingressGatewayLabels | nindent 14 }}
+      ports:
+        - port: {{ .Values.service.port }}
+          protocol: TCP
+    {{- end }}
+    # (iv) Node-originated kubelet health probes + `kubectl port-forward`.
+    {{- range .Values.networkPolicy.probeCidrs }}
+    - from:
+        - ipBlock:
+            cidr: {{ . | quote }}
+            {{- with $.Values.networkPolicy.probeExceptCidrs }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+      ports:
+        - port: {{ $.Values.service.port }}
+          protocol: TCP
+    {{- end }}
+{{- end }}

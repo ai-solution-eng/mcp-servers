@@ -1,0 +1,29 @@
+# AEGIS scan scope for BLENDER-MCP (the BlenderMCP/ app dir) - read by every AEGIS
+# walker, engine and reviewer (aegis core/ignore.py) from the root of the tree
+# being scanned; this app dir is its own scan root.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those
+# are not restated except where the comment says why.
+#
+# Deliberately IN scope: src/ (the whole blender_mcp package), tests/,
+# blender/ (the sidecar Dockerfile, entrypoint.sh, start_addon.py, NOTICE — the
+# unmodified upstream addon.py and the Blender binary are NOT stored in the repo;
+# they are fetched and SHA-256 verified at image build time and recorded in
+# blender/NOTICE), helm templates and values, documentation/, the fleet-hardlinked
+# mcp_auth.py, the vendored mcp_fleet_common/ package, hardlink_config.json, and
+# every dependency manifest and lockfile - the SCA prong reads those.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific deployment values: helm/local/ holds this site's live
+# values files (never committed, never hardlinked, never packaged - helm/.helmignore
+# drops local/ from the chart and hardlink_config.json keeps it out of the mirror).
+# This app root has no .gitignore for the scan to read, so restating the scan
+# config's helm*/local/ here is what makes the exclusion travel with the repo
+# instead of depending on how the scan was created.
+helm*/local/

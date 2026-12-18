@@ -1,0 +1,243 @@
+# blender-mcp — values for the SE-G2 lab cluster
+# (sanitized: literal <cluster-domain> placeholder — replace it with the
+# cluster's domain before apply; no real domain, key or token is committed).
+# Owner: Andrew Bydlon
+# Email: andrew.bydlon@hpe.com
+#
+# ### REQUIRED ### — set before ANY apply (render fails or containers refuse to start)
+#   1. apiKey.existingSecret — the operator-created key Secret (default name
+#      blender-mcp-apikey, key api-keys) MUST pre-exist in the release
+#      namespace or the pod sits in CreateContainerConfigError; every MCP
+#      route is keyed [chart never creates or inlines the key]
+#   2. ezua.virtualService.endpoint — required whenever ezua.enabled (chart
+#      default true); templates/virtualservice.yaml calls `required` on it.
+#      The endpoint must be UNIQUE per release on the shared gateway and
+#      doubles as MCP_HOSTNAME (DNS-rebinding Host pin).
+# ### OPTIONAL ### — major tuning setups (copy the shape from the pointer, don't improvise)
+#   Code execution (default OFF; arbitrary Python in the Blender pod):
+#     tools.allowCodeExec + tools.safeMode — documentation/DEPLOYMENT.md
+#   Persistence (scenes/renders/audit): persistence.* — this file
+#   Render links via S3 (default OFF; look returns presigned links): renderStorage.* — documentation/DEPLOYMENT.md
+#   Network zone (ingress allowlist): networkPolicy.* — values-examples/values-hardened-g2.yaml (OVERLAY)
+#   Self-metrics + ServiceMonitor: metrics.* — this file
+#   Gateway auth (oauth2-proxy / SSO): ezua.authorizationPolicy.* — documentation/DEPLOYMENT.md
+#   Kyverno vendor-label policy: kyverno.enabled — this file
+#   GPU for the Blender sidecar: blender.gpu — documentation/DEPLOYMENT.md (default 0 = CPU)
+#
+# FULL VALUES — every key from helm/values.yaml is present, so this file alone
+# is the complete values document (PCAI's Helm Values editor replaces the
+# chart's bundled values.yaml). Adjust the site-specific lines, then apply.
+# The deep WHY for each key lives in helm/values.yaml. Sanitized: no
+# credentials — real site values live in helm/local/ (never committed/packaged).
+
+# ============================================================================
+# Deployment / Images
+# ============================================================================
+
+deployment:
+  name: blender-mcp
+  appName: blender-mcp
+  replicaCount: 1
+
+# repository/tag/pullPolicy are release-managed — leave at the chart default.
+image:
+  repository: ghcr.io/ai-solution-eng/blender-mcp
+  tag: v0.2.0
+  pullPolicy: IfNotPresent
+
+# Only needed if the GHCR package stays PRIVATE (public packages pull anonymously).
+imagePullSecrets: []
+
+# ============================================================================
+# Blender Sidecar (Blender + Xvfb + upstream addon on loopback:9876)
+# ============================================================================
+
+blender:
+  image:
+    repository: ghcr.io/ai-solution-eng/blender-mcp-blender
+    tag: v0.2.0
+    pullPolicy: IfNotPresent
+  timeoutSeconds: 180   # BLENDER_MCP_TIMEOUT_SECONDS; keep ezua VS timeout above it
+  gpu: 0   # 0 = CPU/software GL under Xvfb (the g2 baseline); >0 requests nvidia.com/gpu
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {cpu: "4", memory: 8Gi}
+
+# ============================================================================
+# MCP Server Resources / Service Exposure
+# ============================================================================
+
+service:
+  type: ClusterIP
+  port: 9104
+  targetPort: 9104
+
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {cpu: "1", memory: 512Mi}
+
+# ============================================================================
+# Security Context
+# ============================================================================
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+
+# ============================================================================
+# Code Execution (execute_blender_code) — GATED, DEFAULT OFF
+# ============================================================================
+
+# Keep allowCodeExec false on the lab cluster: enabling it grants the model
+# arbitrary Python inside the Blender pod (files under /data and /tmp, the pod
+# network, CPU/GPU). safeMode (AST guard, not a sandbox) stays true.
+tools:
+  allowCodeExec: false
+  safeMode: true
+  maxCodeBytes: 65536
+
+# ============================================================================
+# Audit Trail
+# ============================================================================
+
+# Hash-chained JSONL at /data/.audit.jsonl on the data PVC (never raw code).
+audit:
+  enabled: true
+
+# ============================================================================
+# Render Storage (look → S3 presigned links) — OPTIONAL, DEFAULT OFF
+# ============================================================================
+
+# OFF here: look()'s default (base64=false) returns one caption text block —
+# pass base64=true for the inline PNG. To hand back presigned S3 links by
+# default instead, create the bucket + the credential Secret first, then set
+# enabled: true and fill endpoint / publicEndpoint / bucket / existingSecret
+# (documentation/DEPLOYMENT.md "Render links via S3 (optional)"). The chart
+# never creates the bucket or the Secret; never put S3 key material in this file.
+renderStorage:
+  enabled: false
+  endpoint: ""
+  publicEndpoint: ""
+  bucket: ""
+  prefix: "renders/"
+  linkTtlSeconds: 3600
+  existingSecret: ""
+  existingSecretKeyAccess: accessKey
+  existingSecretKeySecret: secretKey
+
+# ============================================================================
+# API Keys — MANDATORY
+# ============================================================================
+
+# Fleet API-key auth: the shared fleet key Secret (key: api-keys). The chart
+# never creates or inlines the key; the pod fails loud until it exists.
+apiKey:
+  existingSecret: "mcp-fleet-apikeys"
+  existingSecretKey: "api-keys"
+
+# ============================================================================
+# Persistence
+# ============================================================================
+
+# gl4f-filesystem is the cluster's RWX class; RWX lets replicas share the
+# volume if you ever scale out (each replica holds its own Blender state).
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClassName: "gl4f-filesystem"
+  accessModes:
+    - ReadWriteMany
+  size: 10Gi
+  mountPath: /data
+
+# ============================================================================
+# Metrics
+# ============================================================================
+
+# Per-tool counters + ServiceMonitor on this cluster (prometheus-operator
+# CRDs present; monitoring/prometheus namespaces reachable by the zone).
+metrics:
+  enabled: true
+  serviceMonitor: true
+  interval: 30s
+
+# ============================================================================
+# PCAI Networking
+# ============================================================================
+
+# Literal cluster-domain placeholder (replace <cluster-domain>); the long MCP
+# timeout covers a camera render or scripted load up to blender.timeoutSeconds.
+ezua:
+  enabled: true
+  domainName: "<cluster-domain>"   # informational only — no template reads it
+  virtualService:
+    enabled: true
+    endpoint: "blender-mcp.<cluster-domain>"   # required; doubles as MCP_HOSTNAME; UNIQUE per release
+    istioGateway: "istio-system/ezaf-gateway"
+    timeout: 660s
+  # Gateway-level auth gate. OFF on the lab cluster — the rotating-token pain
+  # for machine MCP callers is an accepted trade; the mandatory API key at the
+  # pod is the default boundary.
+  authorizationPolicy:
+    enabled: false
+    namespace: "istio-system"
+    providerName: "oauth2-proxy"
+
+# ============================================================================
+# Kyverno Vendor-Label Policy
+# ============================================================================
+
+# Cluster-scoped; ON here (off by default so the default render stays unchanged).
+kyverno:
+  enabled: true
+
+# EXTRA Host values for the DNS-rebinding guard beyond the chart-prepended
+# own-service DNS; the hardened overlay carries an example.
+extraAllowedHosts: []
+
+# ============================================================================
+# MCP Network Zone
+# ============================================================================
+
+# OFF in the base g2 document; values-hardened-g2.yaml turns the zone ON
+# (merge it after this file: -f values.g2.yaml -f values-hardened-g2.yaml).
+networkPolicy:
+  enabled: false
+  sameNamespace: true
+  authorizedClients:
+    namespaces: []
+  allowEzafGatewayIngress: true
+  ingressGatewayNamespace: istio-system
+  ingressGatewayLabels:
+    app: istio-ingressgateway
+  probeCidrs: []
+  probeExceptCidrs: []
+
+# ============================================================================
+# PodDisruptionBudget — ADDITIVE, DEFAULT OFF
+# ============================================================================
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# ============================================================================
+# Pod Placement / Annotations
+# ============================================================================
+
+# Empty here: CPU/software-GL baseline. A GPU sidecar needs blender.gpu > 0
+# plus nodeSelector/tolerations for the GPU nodes.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}

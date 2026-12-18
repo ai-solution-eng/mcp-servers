@@ -1,0 +1,307 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.deployment.name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.deployment.appName }}
+    "hpe-ezua/type": vendor-service
+    "hpe-ezua/app": {{ .Chart.Name }}
+spec:
+  replicas: {{ .Values.deployment.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Values.deployment.appName }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Values.deployment.appName }}
+        "hpe-ezua/type": vendor-service
+        "hpe-ezua/app": {{ .Chart.Name }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      # The server makes zero Kubernetes API calls — no automounted SA token.
+      automountServiceAccountToken: false
+      {{- if .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.imagePullSecrets | nindent 8 }}
+      {{- end }}
+      {{- with .Values.securityContext }}
+      # Pod-level: non-root uid 10001, fsGroup 10001 so the mounted PVC is
+      # writable by both containers; RuntimeDefault seccomp.
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        # ------------------------------------------------------------------
+        # MCP server — streamable-http + SSE at /mcp on port 9104
+        # ------------------------------------------------------------------
+        - name: {{ .Values.deployment.appName }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.containerSecurityContext }}
+          # Read-only rootfs + no privilege escalation + dropped capabilities.
+          # Writable paths: the data PVC, /tmp (HOME=/tmp) and the mounted key dir.
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          # No command/args: the image CMD pins the transport/host/port
+          # (--transport streamable-http sse --host 0.0.0.0 --port 9104).
+          # k8s `args` REPLACE the CMD — passing bare flags here makes the
+          # runtime exec them directly (the fleet v0.1.0 CrashLoop class).
+          ports:
+            - containerPort: {{ .Values.service.targetPort }}
+              name: mcp
+          env:
+            # Rendered in the TEMPLATE from values (Helm never templates
+            # inside values.yaml). Values are quoted strings so booleans and
+            # numbers cross into the container as the server expects.
+            - name: BLENDER_HOST
+              value: "127.0.0.1"
+            - name: BLENDER_PORT
+              value: "9876"
+            - name: BLENDER_MCP_DATA_DIR
+              value: {{ .Values.persistence.mountPath | quote }}
+            - name: BLENDER_MCP_ALLOW_CODE_EXEC
+              value: {{ .Values.tools.allowCodeExec | toString | quote }}
+            - name: BLENDER_MCP_SAFE_MODE
+              value: {{ .Values.tools.safeMode | toString | quote }}
+            - name: BLENDER_MCP_MAX_CODE_BYTES
+              value: {{ .Values.tools.maxCodeBytes | toString | quote }}
+            - name: BLENDER_MCP_TIMEOUT_SECONDS
+              value: {{ .Values.blender.timeoutSeconds | toString | quote }}
+            # Audit: the server default is TRUE, so "false" MUST be rendered
+            # explicitly when audit.enabled is false.
+            - name: BLENDER_MCP_AUDIT_ENABLED
+              value: {{ .Values.audit.enabled | toString | quote }}
+            {{- if .Values.audit.enabled }}
+            - name: BLENDER_MCP_AUDIT_FILE
+              value: {{ printf "%s/.audit.jsonl" .Values.persistence.mountPath | quote }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            # /metrics self-metrics (ADDITIVE, DEFAULT OFF): only rendered
+            # when metrics.enabled is true, so the default pod is unchanged.
+            - name: BLENDER_MCP_METRICS_ENABLED
+              value: "true"
+            {{- end }}
+            {{- $renderStorage := .Values.renderStorage | default dict }}
+            {{- if $renderStorage.enabled }}
+            # Render links via S3 (ADDITIVE, DEFAULT OFF): look() uploads each
+            # render and returns a presigned GET link. SERVER container only —
+            # the sidecar never talks to S3. A missing renderStorage block (an
+            # older pasted values document) resolves to disabled above, never a
+            # nil-pointer render. Required values fail the render (never a
+            # silent half-config): endpoint, bucket and the operator-created
+            # credential Secret must be set; publicEndpoint may be empty (sign
+            # for endpoint), prefix/TTL may be empty (server defaults apply).
+            # The chart never creates the Secret or the bucket, and never
+            # inlines key material; no `optional` — a missing Secret must fail
+            # the container (CreateContainerConfigError).
+            {{- $s3Endpoint := required "renderStorage.endpoint is required when renderStorage.enabled is true" $renderStorage.endpoint }}
+            {{- $s3Bucket := required "renderStorage.bucket is required when renderStorage.enabled is true" $renderStorage.bucket }}
+            {{- $s3Secret := required "renderStorage.existingSecret is required when renderStorage.enabled is true" $renderStorage.existingSecret }}
+            - name: BLENDER_MCP_S3_ENDPOINT
+              value: {{ $s3Endpoint | quote }}
+            - name: BLENDER_MCP_S3_PUBLIC_ENDPOINT
+              value: {{ $renderStorage.publicEndpoint | quote }}
+            - name: BLENDER_MCP_S3_BUCKET
+              value: {{ $s3Bucket | quote }}
+            - name: BLENDER_MCP_S3_PREFIX
+              value: {{ $renderStorage.prefix | quote }}
+            - name: BLENDER_MCP_S3_LINK_TTL_SECONDS
+              value: {{ $renderStorage.linkTtlSeconds | toString | quote }}
+            - name: BLENDER_MCP_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $s3Secret }}
+                  key: {{ $renderStorage.existingSecretKeyAccess }}
+            - name: BLENDER_MCP_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $s3Secret }}
+                  key: {{ $renderStorage.existingSecretKeySecret }}
+            {{- end }}
+            # API keys — MANDATORY. Always from an operator-created Secret:
+            # the chart never creates or inlines a key, and the pod fails loud
+            # (CreateContainerConfigError) until the Secret exists. No
+            # `optional`: a missing Secret must fail the container, not
+            # silently disable auth. Comma-separated keys rotate with zero
+            # downtime.
+            - name: BLENDER_MCP_API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.apiKey.existingSecret }}
+                  key: {{ .Values.apiKey.existingSecretKey }}
+            # The Secret mounted as a FILE — the LIVE key source (it WINS over
+            # the env value above): kubelet refreshes it in place, so a rotated
+            # key is accepted AND a revoked one refused on the next request,
+            # with NO pod restart (os.environ is only the start-up fallback).
+            - name: BLENDER_MCP_API_KEYS_FILE
+              value: /etc/mcp-keys/{{ .Values.apiKey.existingSecretKey }}
+            {{- $svcHost := printf "%s-service.%s.svc.cluster.local:*" .Values.deployment.name .Release.Namespace }}
+            {{- $transportActive := and .Values.ezua.enabled .Values.ezua.virtualService.endpoint }}
+            {{- if $transportActive }}
+            # Public FQDN — pins the Host header (DNS-rebinding protection,
+            # mcp_auth.transport_security_from_env; read at server startup,
+            # so changing it requires a pod restart).
+            - name: MCP_HOSTNAME
+              value: {{ .Values.ezua.virtualService.endpoint | quote }}
+            {{- end }}
+            {{- if or $transportActive .Values.extraAllowedHosts }}
+            # In-cluster callers (svc DNS) — DNS-rebinding allowlist. When
+            # transport security is active (ezua endpoint pinned or any
+            # extraAllowedHosts), the chart ALWAYS includes this release's
+            # own service DNS FIRST — the same name the Service resource
+            # renders and the VS routes to — because the LLM-gateway relay
+            # hop arrives with Host: <deployment.name>-service.<ns>.svc
+            # .cluster.local:<port> (the fleet 421 Misdirected Request class).
+            # Site extraAllowedHosts append after it; entries are matched
+            # verbatim or as `host:*` by the SDK's transport security.
+            - name: MCP_EXTRA_ALLOWED_HOSTS
+              {{- if .Values.extraAllowedHosts }}
+              value: {{ printf "%s,%s" $svcHost (join "," .Values.extraAllowedHosts) | quote }}
+              {{- else }}
+              value: {{ $svcHost | quote }}
+              {{- end }}
+            {{- end }}
+            # Read-only-rootfs scratch: HOME on the /tmp emptyDir keeps any
+            # tempfile/cache write inside the pod (resets with the pod; scenes
+            # and renders persist on the data PVC).
+            - name: HOME
+              value: /tmp
+          # Stateless MCP 2.0: probes hit /healthz — a key-free plain JSON
+          # endpoint that does not depend on the MCP session manager. Never
+          # probe /mcp. Startup allows 150s (30 x 5s) for first-start pulls.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: mcp
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: mcp
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: mcp
+            periodSeconds: 30
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            - name: tmp
+              mountPath: /tmp
+            # Mounted Secret directory: kubelet refreshes the key file in
+            # place, which is what makes rotation restart-free.
+            - name: mcp-keys
+              mountPath: /etc/mcp-keys
+              readOnly: true
+        # ------------------------------------------------------------------
+        # Blender sidecar — Blender GUI under Xvfb + the unmodified upstream
+        # addon listening on 127.0.0.1:9876 (pod loopback ONLY). It has NO
+        # containerPort and NO Service port: all pod containers share one
+        # network namespace, so 127.0.0.1 works pod-locally while the cluster
+        # network never sees the unauthenticated addon socket.
+        # ------------------------------------------------------------------
+        - name: blender
+          image: "{{ .Values.blender.image.repository }}:{{ .Values.blender.image.tag }}"
+          imagePullPolicy: {{ .Values.blender.image.pullPolicy }}
+          {{- $blenderSecurityContext := deepCopy (.Values.containerSecurityContext | default dict) }}
+          {{- $_ := set $blenderSecurityContext "readOnlyRootFilesystem" true }}
+          # Same hardening profile as the server, and the sidecar ALWAYS keeps
+          # readOnlyRootFilesystem=true (its only writable paths are /data, /tmp
+          # and /home/blender) even if containerSecurityContext relaxes the server.
+          securityContext:
+            {{- toYaml $blenderSecurityContext | nindent 12 }}
+          env:
+            - name: HOME
+              value: /home/blender
+            - name: BLENDER_USER_SCRIPTS
+              value: /opt/blender-user
+            # Upstream's once-per-day PyPI update check is disabled: the
+            # sidecar needs no egress and silent addon updates would drift
+            # from the pinned image.
+            - name: BLENDERMCP_NO_UPDATE_CHECK
+              value: "1"
+            - name: TMPDIR
+              value: /tmp
+          # The addon binds pod-loopback only, so kubelet http/tcp probes
+          # cannot reach 9876; probe that the sidecar actually listens there
+          # (iproute2 `ss` ships in the image). Startup tolerates a slow
+          # Blender boot under software GL: 60 x 5s = 300s.
+          startupProbe:
+            exec:
+              command: ["sh", "-c", "ss -ltn 2>/dev/null | grep -q ':9876 '"]
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "ss -ltn 2>/dev/null | grep -q ':9876 '"]
+            periodSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "ss -ltn 2>/dev/null | grep -q ':9876 '"]
+            periodSeconds: 30
+            failureThreshold: 6
+          resources:
+            {{- $blenderResources := deepCopy .Values.blender.resources }}
+            {{- if gt (int .Values.blender.gpu) 0 }}
+            {{- $_ := set $blenderResources.limits "nvidia.com/gpu" (int .Values.blender.gpu) }}
+            {{- end }}
+            {{- toYaml $blenderResources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.persistence.mountPath }}
+            - name: tmp
+              mountPath: /tmp
+            - name: home-blender
+              mountPath: /home/blender
+      volumes:
+        {{- if .Values.persistence.enabled }}
+        # Shared state (scenes/, renders/, .tmp/, .audit.jsonl): the
+        # chart-created PVC (<name>-data) or an operator-provided existingClaim.
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (printf "%s-data" .Values.deployment.name) }}
+        {{- else }}
+        # persistence disabled: an emptyDir keeps the pod functional, but
+        # scenes, renders and audit vanish with the pod — throwaway only.
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        # Read-only-rootfs scratch: /tmp for the server (HOME=/tmp) and the
+        # sidecar (TMPDIR=/tmp and the X11 socket); resets with the pod.
+        - name: tmp
+          emptyDir: {}
+        # Writable HOME for Blender under the read-only rootfs.
+        - name: home-blender
+          emptyDir: {}
+        # API-key Secret mounted as a directory (optional: a missing Secret
+        # must fail loud on the env above, not on the mount).
+        - name: mcp-keys
+          secret:
+            secretName: {{ .Values.apiKey.existingSecret }}
+            optional: true

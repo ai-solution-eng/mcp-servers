@@ -1,0 +1,34 @@
+# Build context for the blender-mcp SERVER image (Dockerfile at the repo root).
+# The sidecar image builds from blender/ as its own context, so the Blender
+# launcher there is not part of this one. Only pyproject.toml, src/, mcp_auth.py
+# and mcp_fleet_common/ are COPY'd by the Dockerfile; tests/test_packaging.py
+# asserts nothing build-required is ignored here.
+.git/
+.venv/
+.uv-cache/
+.uv-python/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+*.log
+*.tar.gz
+*.tgz
+helm/
+helm*/local/
+documentation/
+tests/
+blender/
+README.md
+PORTING.md
+.gitignore
+.aegisignore
+.dockerignore
+hardlink_config.json
+hardlinker.py
+automation.sh
+bump_version.sh
+prune_charts.py
+ruff.toml
+mypy.ini

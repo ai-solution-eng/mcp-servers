@@ -1,0 +1,125 @@
+{{- $name := .Values.deployment.name -}}
+{{- $ns := .Release.Namespace -}}
+{{- $secret := .Values.apiKey.existingSecret -}}
+{{- $key := .Values.apiKey.existingSecretKey -}}
+{{- $gatewayEnabled := and .Values.ezua.enabled .Values.ezua.virtualService.enabled -}}
+{{- $auditPath := printf "%s/.audit.jsonl" .Values.persistence.mountPath -}}
+{{- $claim := .Values.persistence.existingClaim | default (printf "%s-data" .Values.deployment.name) -}}
+
+blender-mcp {{ .Chart.Version }} (app {{ .Chart.AppVersion }}) deployed to namespace {{ $ns }}.
+
+════════════════════════════════════════════════════════════════════
+1. API key — REQUIRED BEFORE THE POD WILL START.
+   Every MCP request requires a key, so this chart NEVER runs without one
+   and NEVER creates or inlines the Secret. Until the Secret below exists
+   in this namespace, the pod sits in CreateContainerConfigError:
+
+  kubectl -n {{ $ns }} create secret generic {{ $secret }} \
+    --from-literal="{{ $key }}=$(openssl rand -hex 32)" \
+    --dry-run=client -o yaml | kubectl apply -f -
+
+   Read it back:
+  kubectl -n {{ $ns }} get secret {{ $secret }} -o jsonpath='{.data.{{ $key }}}' | base64 -d
+
+   ROTATION (zero downtime): the value is a COMMA-SEPARATED list of valid
+   keys — append the new one, move clients over, drop the old:
+  kubectl -n {{ $ns }} create secret generic {{ $secret }} \
+    --from-literal="{{ $key }}=new-key,old-key" \
+    --dry-run=client -o yaml | kubectl apply -f -
+   The Secret is mounted as a FILE at /etc/mcp-keys/{{ $key }} — the live
+   key source, refreshed in place by the kubelet — and read as
+   BLENDER_MCP_API_KEYS at start-up. A rotated key is accepted and a
+   revoked one refused on the next request, with NO pod restart. The
+   fleet-universal MCP_API_KEYS env is honored too (the server unions
+   both variables).
+
+════════════════════════════════════════════════════════════════════
+2. Endpoints:
+  kubectl -n {{ $ns }} port-forward deploy/{{ $name }} {{ .Values.service.port }}:{{ .Values.service.targetPort }}
+  MCP    : http://localhost:{{ .Values.service.port }}/mcp   (X-API-Key: <api-key>)
+  Health : http://localhost:{{ .Values.service.port }}/healthz   (key-free)
+{{- if $gatewayEnabled }}
+  Gateway: https://{{ .Values.ezua.virtualService.endpoint }}/mcp   (X-API-Key: <api-key>)
+{{- end }}
+{{- if .Values.metrics.enabled }}
+  Metrics: http://localhost:{{ .Values.service.port }}/metrics   (key-free{{ if .Values.metrics.serviceMonitor }}; ServiceMonitor enabled{{ else }}; ServiceMonitor disabled{{ end }})
+{{- end }}
+
+  MCP client config:
+  { "mcpServers": { "blender": { "type": "remote", "url": "{{ if $gatewayEnabled }}https://{{ .Values.ezua.virtualService.endpoint }}{{ else }}http://localhost:{{ .Values.service.port }}{{ end }}/mcp", "headers": { "X-API-Key": "<api-key>" } } } }
+
+  Smoke call (stateless MCP 2.0 tools/list — official SDK clients add the
+  Mcp-* routing headers and the params._meta envelope automatically):
+  curl -sS -X POST http://localhost:{{ .Values.service.port }}/mcp \
+    -H "X-API-Key: $BLENDER_MCP_KEY" \
+    -H "Content-Type: application/json" \
+    -H "Accept: application/json, text/event-stream" \
+    -H "Mcp-Protocol-Version: 2026-07-28" \
+    -H "Mcp-Method: tools/list" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+  Legacy 2025-era clients work too: plain initialize / tools/list without
+  the Mcp-* headers is served by the same stateless process.
+
+════════════════════════════════════════════════════════════════════
+3. Verify:
+  kubectl -n {{ $ns }} rollout status deploy/{{ $name }}
+  kubectl -n {{ $ns }} logs deploy/{{ $name }} -c {{ .Values.deployment.appName }} | head -20
+  kubectl -n {{ $ns }} logs deploy/{{ $name }} -c blender | head -20
+  curl -s        localhost:{{ .Values.service.port }}/healthz
+  curl -s -o /dev/null -w '%{http_code}\n' localhost:{{ .Values.service.port }}/mcp   # 401 without a key
+  # the tools/list smoke call above returning tool definitions proves routing,
+  # the API key and the MCP envelope all work.
+
+  Readiness: the server container probes GET /healthz; the blender
+  container probes that the addon listens on 127.0.0.1:9876 (exec
+  `ss -ltn | grep ':9876 '`). First start can take minutes while the
+  sidecar image is pulled and Blender boots under Xvfb — startup probes
+  allow 150s (server) and 300s (Blender).
+
+════════════════════════════════════════════════════════════════════
+4. Security posture — read before enabling anything:
+  • CODE EXECUTION IS OFF BY DEFAULT (tools.allowCodeExec={{ .Values.tools.allowCodeExec }}).
+    execute_blender_code is registered but refuses with a clear error.
+    tools.safeMode={{ .Values.tools.safeMode }} is an AST guard, NOT a sandbox; it is
+    consulted only when code exec is enabled. Enabling tools.allowCodeExec
+    lets the model run arbitrary Python inside the
+    Blender sidecar pod: any file under /data and /tmp, the pod network,
+    CPU/GPU — shell-equivalent access to this pod. Enable it only on a
+    dedicated, keyed, gateway-fronted deployment, and keep safeMode true
+    unless you genuinely need unrestricted bpy/imports.
+  • The Blender addon socket listens on 127.0.0.1:9876 (pod loopback) ONLY.
+    It has no authentication and is deliberately NOT exposed by any
+    containerPort, Service port or NetworkPolicy rule; the MCP server is
+    its only client. Never bind it to 0.0.0.0 or add a Service port for it.
+  • State is single-tenant / shared: one Blender process, one open scene,
+    one request in flight at a time. Scenes ({{ .Values.persistence.mountPath }}/scenes),
+    renders ({{ .Values.persistence.mountPath }}/renders) and the audit trail
+    ({{ $auditPath }}) live on the data PVC
+    (persistence.enabled={{ .Values.persistence.enabled }}{{ if .Values.persistence.enabled }}, claim {{ $claim }}{{ end }}).
+    With persistence.enabled=false they are an emptyDir and vanish with the pod.
+  {{- if .Values.audit.enabled }}
+  • Audit: ON — hash-chained JSONL at {{ $auditPath }} (scene/code events; code_exec
+    records a code hash and size, never raw code).
+  {{- else }}
+  • Audit: OFF — BLENDER_MCP_AUDIT_ENABLED="false" is rendered explicitly.
+  {{- end }}
+  • Auth: the API key is mandatory on /mcp; /health, /healthz and (when
+    enabled) /metrics stay key-free for kubelet and Prometheus. Gateway
+    oauth2-proxy auth (ezua.authorizationPolicy.enabled={{ .Values.ezua.authorizationPolicy.enabled }}) is optional and off by default.
+  • Both containers run non-root (uid 10001) with a read-only root
+    filesystem, dropped capabilities, no privilege escalation and no
+    ServiceAccount token. Single replica: enabling podDisruptionBudget
+    blocks drains until you scale out.
+
+════════════════════════════════════════════════════════════════════
+5. Licences / attribution:
+  • The MCP server image (ghcr.io/ai-solution-eng/blender-mcp) is
+    MIT-licensed HPE AI Solution Engineering code.
+  • The Blender sidecar image (ghcr.io/ai-solution-eng/blender-mcp-blender)
+    bundles Blender 4.5.18 LTS (GPL-3.0-or-later, © Blender Foundation;
+    https://projects.blender.org/blender/blender) and the unmodified upstream
+    addon from ahujasid/mcp-for-blender v2.6.6 (GPL-3.0-or-later;
+    https://github.com/ahujasid/mcp-for-blender). Those components remain
+    under the GPL; the sidecar image ships their licence texts and source
+    links. Redistributing the sidecar image carries the corresponding GPL
+    source-offer obligations.

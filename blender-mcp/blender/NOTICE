@@ -1,0 +1,56 @@
+blender-mcp-blender image — third-party notices
+================================================
+
+This image redistributes the following third-party works UNMODIFIED. Both are
+licensed under GPL-3.0-or-later. The licence texts are installed next to this
+file in the image:
+
+  /opt/blender/LICENSE.mcp-for-blender      GPL-3.0-or-later (mcp-for-blender)
+  /opt/blender/LICENSE-MIT.mcp-for-blender  MIT (code retained from
+                                            mcp-for-blender <= 2.3.4; copied
+                                            from the pinned wheel)
+
+1. Blender 4.5.18 LTS (Linux x64)
+   - Copyright: Blender Foundation and contributors
+   - Licence: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+   - Binary distributed in this image:
+       https://download.blender.org/release/Blender4.5/blender-4.5.18-linux-x64.tar.xz
+       SHA-256: 1109ac2261edee8d1074283ddefc6f150a7590e1d6c73ac00144ce64cc81ffad
+     (also mirrored at ftp.nluug.nl/pub/graphics/blender/release/Blender4.5/
+      and mirrors.aliyun.com/blender/release/Blender4.5/ with the same SHA-256)
+   - Corresponding source:
+       https://download.blender.org/source/blender-4.5.18.tar.xz
+       https://projects.blender.org/blender/blender (release tag v4.5.18)
+   - Modifications: NONE. The upstream tarball is extracted as-is into
+     /opt/blender (with --strip-components=1) and run as the 'blender' binary.
+
+2. mcp-for-blender 2.6.6 — the bundled Blender add-on (addon.py)
+   - Project: https://github.com/ahujasid/mcp-for-blender
+   - PyPI release: https://pypi.org/project/mcp-for-blender/2.6.6/
+   - Wheel: mcp_for_blender-2.6.6-py3-none-any.whl
+       SHA-256: 1210f33c33bdaccad247a64815b384e994ee9523f8cd8256e945007eedc0c287
+   - Licence: GNU General Public License v3.0 or later (GPL-3.0-or-later);
+     code retained from versions <= 2.3.4 remains MIT (LICENSE-MIT).
+   - Installed by copying blender_mcp/bundled/addon.py out of the verified wheel
+     byte-for-byte to /opt/blender-user/addons/blender_mcp.py.
+   - Modifications: NONE. No upstream Python package code is installed or run
+     in this image; only the add-on file and its two licence texts are taken
+     from the wheel.
+   - Corresponding source: the upstream Git repository above, and the PyPI
+     source distribution for 2.6.6 at
+       https://pypi.org/project/mcp-for-blender/2.6.6/#files
+
+3. Our own code in this image (MIT)
+   - blender/Dockerfile, blender/entrypoint.sh and blender/start_addon.py, plus
+     the blender-mcp server package, are MIT-licensed (see the repository
+     root). These files are not derived from GPL code: they launch Blender and
+     load the unmodified add-on through Blender's public add-on API
+     (addon_utils.enable), and talk to the add-on's documented TCP protocol.
+
+Source offer
+------------
+The complete corresponding source for the GPL works is available at the URLs
+above: Blender 4.5.18 at https://download.blender.org/source/blender-4.5.18.tar.xz
+(or the Blender Git repository), and mcp-for-blender 2.6.6 at
+https://pypi.org/project/mcp-for-blender/2.6.6/#files (or the GitHub repository).
+This notice is installed at /opt/blender/NOTICE.

@@ -1,0 +1,42 @@
+# AEGIS scan scope for SQLhandler - read by every AEGIS walker, engine and reviewer
+# (aegis core/ignore.py) from the root of the tree being scanned.
+#
+# Intake: scripts/tar-for-aegis.sh already drops build output, caches, virtualenvs,
+# nested archives, .scratch/ and .env before the archive is built, so nothing here
+# repeats those: a rule for a path that never reaches the scan is dead weight.
+# The scan also reads .dockerignore and .gitignore and passes helm*/local/; those are
+# not restated except where a comment says why. .dockerignore is the widest of the
+# three: it has already cut the scan down to what the image ships (its tests/, bench/
+# and helm/ entries are why those trees are almost absent) - this file narrows the rest.
+#
+# Deliberately IN scope: src/, mcp_fleet_common/, scripts/, documentation/, the demo
+# runbook, the CI workflow, and every dependency manifest and lockfile - SCA reads them.
+#
+# Syntax: gitignore subset - trailing slash means directories only, leading slash
+# anchors here, star/question mark stay within a segment, double-star crosses
+# slashes, exclamation mark re-includes, last match wins. Max 400 rules.
+
+# Live, cluster-specific deployment values: one cluster's values.g2.yaml, secrets.g2.yaml,
+# policy*.g2.yaml, semantic catalog and per-site profiles. This is the fleet convention
+# (helm*/local/), the scan config already passes it, and restating it here makes the scope
+# travel with the repo. .gitignore deliberately re-publishes two files from this dir
+# (README.md, values.example.yaml) with later '!' rules; those stay in scope on purpose -
+# a real secret leak would land in exactly them.
+helm*/local/
+
+# Prior-wave audit scratch: line-numbered snapshots of five src/sqlhandler modules written
+# 2026-10-16 11:17 by the audit wave whose .scratch/audit-2026-10-16/ was since deleted.
+# Stale and referenced nowhere - server.py.ln stops at line 1,549 where live server.py runs
+# to 5,181 - so scanning them re-reports findings against code that no longer exists.
+.audit-zone-readonly/
+
+# Local smoke-run state from 2026-10-06: an empty key store, a throwaway grant policy and
+# an empty server.log. Runtime data, not code - no module reads it and the image never
+# copies it (the Dockerfile takes only src/, pyproject.toml, README.md and the lock file).
+.smoke-policy/
+
+# Generated reports of the 2026-11-12 and 2026-12-10 remediation waves - the same class of
+# artifact as the .scratch/ scan bundles tar already drops. They quote the pre-fix code and
+# the exploits that closed it, so scanning them re-raises closed bugs as live findings.
+AUDIT-*.md
+REMEDIATION-*.md

@@ -1,0 +1,21 @@
+# blender-mcp — headless Blender scene, render and code tools over MCP 2.0
+# (Blender + Xvfb sidecar, upstream addon on pod loopback) for PCAI.
+apiVersion: v2
+name: blender-mcp
+description: >-
+  Blender MCP Server — headless Blender scene, render and code tools over
+  MCP 2.0 (streamable-HTTP + SSE), backed by a Blender + Xvfb sidecar
+  hosting the upstream addon on pod loopback, behind the PCAI Istio
+  gateway.
+type: application
+version: 0.2.0
+appVersion: "v0.2.0"
+keywords:
+  - mcp
+  - blender
+  - 3d
+  - render
+  - hpe
+  - pcai
+maintainers:
+  - name: HPE AI Solution Engineering

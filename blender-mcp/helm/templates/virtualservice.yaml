@@ -1,0 +1,42 @@
+{{- if and .Values.ezua.enabled .Values.ezua.virtualService.enabled }}
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: {{ .Values.deployment.name }}-vs
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.deployment.appName }}
+    "hpe-ezua/type": vendor-service
+    "hpe-ezua/app": {{ .Chart.Name }}
+spec:
+  gateways:
+    - {{ .Values.ezua.virtualService.istioGateway }}
+  hosts:
+    # REQUIRED and unique per release on the shared gateway: two
+    # VirtualServices claiming one host split traffic between their backends.
+    - {{ .Values.ezua.virtualService.endpoint | required "\nValid .Values.ezua.virtualService.endpoint is required !" }}
+  http:
+    # MCP clients: stateless streamable-HTTP + legacy SSE at /mcp -> MCP
+    # server (9104). Generous timeout: a camera render or scripted load can
+    # legitimately run to blender.timeoutSeconds.
+    - match:
+        - uri:
+            prefix: /mcp
+      route:
+        - destination:
+            host: {{ .Values.deployment.name }}-service.{{ .Release.Namespace }}.svc.cluster.local
+            port:
+              number: {{ .Values.service.port }}
+      timeout: {{ .Values.ezua.virtualService.timeout }}
+    # Everything else -> same service: /health, /healthz and (when enabled)
+    # /metrics for smoke tests; the MCP routes stay keyed at the pod.
+    - match:
+        - uri:
+            prefix: /
+      route:
+        - destination:
+            host: {{ .Values.deployment.name }}-service.{{ .Release.Namespace }}.svc.cluster.local
+            port:
+              number: {{ .Values.service.port }}
+      timeout: {{ .Values.ezua.virtualService.timeout }}
+{{- end }}

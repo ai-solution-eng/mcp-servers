@@ -1,0 +1,324 @@
+# blender-mcp — headless Blender scene, render and code tools over MCP 2.0,
+# for PCAI. One pod: the MCP server (port 9104) + a Blender + Xvfb sidecar
+# hosting the upstream addon on 127.0.0.1:9876 (pod loopback only); scenes,
+# renders and the audit trail live on a shared PVC.
+# Owner: Andrew Bydlon
+# Email: andrew.bydlon@hpe.com
+#
+# ### REQUIRED ### — set before ANY apply (render fails or containers refuse to start)
+#   1. apiKey.existingSecret — the operator-created key Secret (default name
+#      blender-mcp-apikey, key api-keys) MUST pre-exist in the release
+#      namespace or the pod sits in CreateContainerConfigError; every MCP
+#      route is keyed [chart never creates or inlines the key]
+#   2. ezua.virtualService.endpoint — required whenever ezua.enabled (chart
+#      default true); templates/virtualservice.yaml calls `required` on it.
+#      The endpoint must be UNIQUE per release on the shared gateway (two
+#      VirtualServices claiming one host split traffic) and doubles as
+#      MCP_HOSTNAME (DNS-rebinding Host pin).
+# ### OPTIONAL ### — major tuning setups (copy the shape from the pointer, don't improvise)
+#   Code execution (default OFF; arbitrary Python in the Blender pod):
+#     tools.allowCodeExec + tools.safeMode — documentation/DEPLOYMENT.md
+#   Persistence (scenes/renders/audit): persistence.* — values-examples/values.g2.yaml
+#   Render links via S3 (default OFF; look returns presigned links): renderStorage.* — documentation/DEPLOYMENT.md
+#   Network zone (ingress allowlist): networkPolicy.* — values-examples/values-hardened-g2.yaml (OVERLAY)
+#   Self-metrics + ServiceMonitor: metrics.* — documentation/DEPLOYMENT.md
+#   Gateway auth (oauth2-proxy / SSO): ezua.authorizationPolicy.* — documentation/DEPLOYMENT.md
+#   Kyverno vendor-label policy: kyverno.enabled — values-examples/values.g2.yaml
+#   GPU for the Blender sidecar: blender.gpu — documentation/DEPLOYMENT.md (default 0 = CPU)
+
+# ============================================================================
+# Deployment / Images
+# ============================================================================
+
+deployment:
+  name: blender-mcp
+  appName: blender-mcp
+  replicaCount: 1
+
+image:
+  repository: ghcr.io/ai-solution-eng/blender-mcp
+  tag: v0.2.0
+  pullPolicy: IfNotPresent
+
+# GHCR-pull Secret, only if the package stays PRIVATE (public pulls are anonymous):
+#   kubectl create secret docker-registry ghcr-pull -n blender-mcp --docker-server=ghcr.io --docker-username=<gh-user> --docker-password=<gh-PAT-with-read:packages>
+imagePullSecrets: []
+
+# ============================================================================
+# Blender Sidecar (Blender + Xvfb + upstream addon on loopback:9876)
+# ============================================================================
+
+# The sidecar runs the pinned headless Blender image; the upstream addon
+# listens on 127.0.0.1:9876 inside the pod network namespace. It has NO
+# containerPort and NO Service port — the MCP server reaches it over
+# loopback only, and the cluster network never sees the socket.
+blender:
+  image:
+    repository: ghcr.io/ai-solution-eng/blender-mcp-blender
+    tag: v0.2.0
+    pullPolicy: IfNotPresent
+  # Socket command timeout in seconds (BLENDER_MCP_TIMEOUT_SECONDS). Keep
+  # ezua.virtualService.timeout above this so long renders are not cut at the
+  # edge. One command is in flight at a time; a camera render can hold the
+  # whole timeout.
+  timeoutSeconds: 180
+  # GPU request for the sidecar only (nvidia.com/gpu under limits). 0 = no
+  # GPU resource at all: Cycles/EEVEE run on CPU/software GL under Xvfb (slow
+  # but functional). A GPU also needs nodeSelector/tolerations for the GPU
+  # nodes and a GPU-capable image — see documentation/DEPLOYMENT.md.
+  gpu: 0
+  # Blender under Xvfb is the heavy half of the pod: 1Gi request / 8Gi limit
+  # is the floor for scene loads and CPU renders; raise for large scenes.
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {cpu: "4", memory: 8Gi}
+
+# ============================================================================
+# MCP Server Resources / Service Exposure
+# ============================================================================
+
+service:
+  type: ClusterIP
+  port: 9104
+  targetPort: 9104
+
+# The MCP server (streamable-http + SSE at /mcp, port 9104) is lightweight;
+# the Blender sidecar above carries the actual workload.
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {cpu: "1", memory: 512Mi}
+
+# ============================================================================
+# Security Context
+# ============================================================================
+
+# Pod-level: non-root uid 10001, fsGroup 10001 so the mounted PVC is writable
+# by both containers.
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+
+# Container-level, applied to BOTH containers: read-only root filesystem
+# (writable paths are the PVC, /tmp and the sidecar's /home/blender), no
+# privilege escalation, all capabilities dropped.
+containerSecurityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+    - ALL
+
+# ============================================================================
+# Code Execution (execute_blender_code) — GATED, DEFAULT OFF
+# ============================================================================
+
+# Two independent gates:
+#   tools.allowCodeExec — master switch. false registers
+#     execute_blender_code but it refuses with a clear error. true arms it:
+#     the model can then run arbitrary Python inside the Blender sidecar pod
+#     (files under /data and /tmp, the pod network, CPU/GPU) — treat it as
+#     shell-equivalent access to this pod and leave it false unless the
+#     deployment genuinely needs scripted modelling.
+#   tools.safeMode — default TRUE (safer than upstream's opt-in default):
+#     an AST guard rejects dangerous imports, builtins, dunder access and
+#     attribute paths before the code ever reaches Blender. It is a
+#     prompt-injection guard, NOT a sandbox; the pod boundary plus this
+#     opt-in are the security boundary.
+#   tools.maxCodeBytes — hard code-size cap in both modes.
+tools:
+  allowCodeExec: false
+  safeMode: true
+  maxCodeBytes: 65536
+
+# ============================================================================
+# Audit Trail
+# ============================================================================
+
+# Hash-chained JSONL audit log on the data PVC (scene save/open/reset and
+# code_exec with a code hash — never raw code). false renders
+# BLENDER_MCP_AUDIT_ENABLED="false" explicitly, because the server default
+# is true. Trail path: <persistence.mountPath>/.audit.jsonl.
+audit:
+  enabled: true
+
+# ============================================================================
+# Render Storage (look → S3 presigned links) — OPTIONAL, DEFAULT OFF
+# ============================================================================
+
+# When enabled, look() keeps saving the PNG under <mountPath>/renders/ and
+# ALSO uploads it to the S3-compatible bucket below; the tool then returns a
+# caption + a time-limited PRESIGNED GET link as text instead of inline base64
+# image bytes (base64=true still returns the inline image, plus the link when
+# configured). DISABLED renders no BLENDER_MCP_S3_* env on the pod. The chart
+# never creates the bucket or the credential Secret: both are operator-created
+# and must pre-exist. While enabled, an empty endpoint, bucket or
+# existingSecret fails the render (publicEndpoint may be empty = sign links for
+# endpoint; prefix/TTL may be empty = server defaults: renders/ and 3600).
+# endpoint is the in-cluster S3 API the server uploads to (path-style, SigV4);
+# publicEndpoint is the browser-reachable host the links are signed for.
+# linkTtlSeconds is the URL lifetime, clamped by the server to 60..604800
+# (SigV4's 7-day ceiling). Bucket + Secret steps: documentation/DEPLOYMENT.md
+# "Render links via S3 (optional)".
+# SECRET: existingSecret names an operator-created Secret carrying the S3 key
+# pair (keys existingSecretKeyAccess / existingSecretKeySecret); the chart
+# renders them as secretKeyRef env on the SERVER container only and never
+# inlines key material — a missing Secret is CreateContainerConfigError.
+renderStorage:
+  enabled: false
+  endpoint: ""            # in-cluster S3 API endpoint the server uploads to; e.g. http://seaweedfs-s3.seaweedfs.svc.cluster.local:8333
+  publicEndpoint: ""      # host presigned GET links are signed for (browser-reachable); "" = endpoint
+  bucket: ""              # bucket that must already exist
+  prefix: "renders/"      # key prefix inside the bucket
+  linkTtlSeconds: 3600    # presigned link lifetime, 60..604800
+  existingSecret: ""      # operator-created Secret with the S3 keys; REQUIRED when enabled
+  existingSecretKeyAccess: accessKey
+  existingSecretKeySecret: secretKey
+
+# ============================================================================
+# API Keys — MANDATORY
+# ============================================================================
+
+# Every MCP request must present a key (X-API-Key: <key> or
+# Authorization: Bearer <key>); /health, /healthz and (when enabled) /metrics
+# stay key-free for probes and scraping. Comma-separated keys enable
+# zero-downtime rotation. The chart NEVER creates or inlines the key: it
+# renders BLENDER_MCP_API_KEYS from this Secret (start-up fallback) and
+# mounts the same Secret at /etc/mcp-keys/<existingSecretKey> as the LIVE
+# source (kubelet refreshes the file in place, so a rotated key is accepted
+# and a revoked one refused with no pod restart). The pod fails loud
+# (CreateContainerConfigError) until the Secret exists.
+apiKey:
+  existingSecret: blender-mcp-apikey
+  existingSecretKey: api-keys
+
+# ============================================================================
+# Persistence
+# ============================================================================
+
+# Scenes (<mountPath>/scenes), renders (<mountPath>/renders), temp
+# screenshots (<mountPath>/.tmp) and the audit trail (<mountPath>/.audit.jsonl)
+# live on one PVC mounted into both containers. Single replica:
+# ReadWriteOnce is enough on RWO-only storage classes; use ReadWriteMany on
+# gl4f-filesystem if you scale replicas (each replica runs its own Blender
+# sidecar and holds its own scene state on the shared volume).
+# existingClaim uses an operator-created PVC and suppresses templates/pvc.yaml.
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClassName: ""   # "" = cluster default StorageClass; g2 pins gl4f-filesystem
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  mountPath: /data
+
+# ============================================================================
+# Metrics
+# ============================================================================
+
+# Self-metrics: ONE counter family on the MCP container
+# (blender_mcp_tool_requests_total{tool,outcome}); true serves /metrics on the
+# MCP port (key-free) and, when metrics.serviceMonitor is also true, renders
+# templates/servicemonitor.yaml. metrics.enabled defaults OFF so the default
+# render is unchanged; the ServiceMonitor needs the prometheus-operator CRDs.
+metrics:
+  enabled: false
+  serviceMonitor: true
+  interval: 30s
+
+# ============================================================================
+# PCAI Networking (HPE Ezmeral Unified Analytics)
+# ============================================================================
+
+# Deploys the Istio VirtualService through the ezaf-gateway; /mcp and / both
+# route to the MCP Service on port 9104. The endpoint is REQUIRED whenever
+# ezua is enabled, must be unique per release on the shared gateway, and
+# doubles as MCP_HOSTNAME (the DNS-rebinding Host pin). The 660s gateway
+# timeout leaves headroom over the per-command blender.timeoutSeconds.
+ezua:
+  enabled: true
+  domainName: "${DOMAIN_NAME}"   # informational only — no template reads it
+  virtualService:
+    # Gate DIRECTLY on this key: false unrenders the VS while ezua.enabled
+    # keeps driving the other gates (never use a `default` here — Sprig's
+    # default treats an explicit false as empty).
+    enabled: true
+    endpoint: "blender-mcp.${DOMAIN_NAME}"
+    istioGateway: "istio-system/ezaf-gateway"
+    timeout: 660s
+  # Gateway-level auth gate (oauth2-proxy / SSO bearer). OFF by default: the
+  # rotating SSO token is a known pain for machine MCP callers, so the
+  # mandatory API key above is the default boundary.
+  authorizationPolicy:
+    enabled: false
+    namespace: "istio-system"
+    providerName: "oauth2-proxy"
+
+# ============================================================================
+# Kyverno Vendor-Label Policy
+# ============================================================================
+
+# Pre-install ClusterPolicy stamping the hpe-ezua/* vendor labels (Pod,
+# Deployment, Service) in this release namespace. OFF by default so clusters
+# without the Kyverno CRD still install; the chart also stamps the vendor
+# labels natively on Deployment/Pod/Service/VS/NetworkPolicy metadata.
+kyverno:
+  enabled: false
+
+# EXTRA Host values for the SDK's DNS-rebinding protection (in-cluster
+# callers; matched verbatim or as host:*). The release's own service DNS
+# (<deployment.name>-service.<namespace>.svc.cluster.local:*) is ALWAYS
+# prepended when transport security is active; loopback is implicit.
+extraAllowedHosts: []
+
+# ============================================================================
+# MCP Network Zone
+# ============================================================================
+
+# Ingress allowlist (ADDITIVE, OFF by default). Once enabled anything not
+# matched is DENIED: same-namespace pods, the authorized client namespaces
+# (the LLM-gateway relay namespace goes first), ezaf-gateway pods, and
+# node-originated kubelet probes. Egress is intentionally unrestricted (the
+# default Blender pod needs no egress). Include the Prometheus scrape
+# namespaces whenever metrics.serviceMonitor is on, or scraping dies silently.
+networkPolicy:
+  enabled: false
+  sameNamespace: true
+  authorizedClients:
+    namespaces: []
+  allowEzafGatewayIngress: true   # keep the gateway path open (external traffic rides the SSO-gated edge)
+  ingressGatewayNamespace: istio-system
+  ingressGatewayLabels:
+    app: istio-ingressgateway   # live edge-pod label (NOT app=ezaf-gateway)
+  # Node-originated kubelet probes; NEVER 0.0.0.0/0 with empty
+  # probeExceptCidrs — templates/networkpolicy.yaml fails such a render.
+  probeCidrs: []
+  probeExceptCidrs: []
+
+# ============================================================================
+# PodDisruptionBudget — ADDITIVE, DEFAULT OFF
+# ============================================================================
+
+# Voluntary-eviction guard for node drains (templates/pdb.yaml, policy/v1).
+# DEFAULT OFF keeps the default render byte-identical. Single-replica
+# caveat: with replicaCount 1, minAvailable: 1 blocks ALL voluntary evictions
+# — a drain waits. That is the intended safety trade; operators wanting
+# drainable HA should raise deployment.replicaCount (>= 2) first. Each
+# replica runs its own Blender sidecar and holds its own scene state.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# ============================================================================
+# Pod Placement / Annotations
+# ============================================================================
+
+# Standard scheduling knobs, rendered only when non-empty. For a GPU
+# sidecar set blender.gpu > 0 plus a nodeSelector/toleration for the GPU
+# nodes (see documentation/DEPLOYMENT.md).
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
