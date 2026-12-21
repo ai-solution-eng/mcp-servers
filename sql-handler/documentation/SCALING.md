@@ -64,8 +64,10 @@ process** — the 4-replica leg's lower per-replica number is the L1 lottery,
 not process capacity. More processes per pod = lower hit rate per process =
 lower warm qps.
 
-The shared L2 (`l2cache.py`) mitigates only part of this: OFF by default
-(`cache.l2.enabled: false`; needs an RWX PVC), and results smaller than
+The shared L2 (`l2cache.py`) mitigates only part of this: OFF by default in
+the chart (`cache.l2.enabled: false`; needs an RWX PVC) — though G2 enables
+it (`helm/local/values.g2.yaml`: `cache.l2.enabled: true`, backed by the 5Gi
+RWX catalog store; 0 L2 hits were observed over 14 days) — and results smaller than
 `SQLHANDLER_L2_MIN_BYTES` (256 KiB) deliberately skip it — "PVC IO
 round-trips small results slower than recomputing them" (l2cache.py). The
 hits that matter most (the ~18–25 ms in-cluster warm floor; small results)
@@ -143,9 +145,9 @@ required, then `memory_limit = fraction × limit / N` and
 shared-or-divided state: `cache.l2` becomes required (RWX PVC), yet small
 results still bypass it (§2); the async job registry needs a shared `SQLHANDLER_JOBS_DIR`
 on an RWX PVC or `query_status`/`query_result` fail across workers — the same
-failure the multi-replica note in [MCP.md](MCP.md) describes; that directory is
-**not chart-exposed** today and must be set out of band
-([CONFIGURATION.md §9](CONFIGURATION.md#9-what-the-chart-does-not-wire)); saved queries and the
+failure the multi-replica note in [MCP.md](MCP.md) describes; the chart wires it
+via `query.jobsDir` (e.g. a directory on the RWX catalog store —
+[CONFIGURATION.md §3](CONFIGURATION.md#3-async-query-jobs)); saved queries and the
 catalog store are files — safe, racing benignly (last write wins); (4)
 re-bench warm qps per pod — the 2026-09-23 tables are the baseline, and
 pooled MCP connections must be counted per worker, not per pod.

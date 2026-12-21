@@ -53,14 +53,26 @@ then the same workload against **4 replicas** (two independent runs:
   4 replicas still held 5.2–6.7 qps, but per-scan latency suffers — raise the
   CPU **limit** for large-table scans (Omnilife runs 16 cores), keep the
   requests small.
-- **HPA owns the replica count** (`autoscaling.enabled`, min 4 / max 8 on G2).
-  The CPU@80% target is **runaway protection, not load-following**: steady-state
-  CPU sits near ~8% of limits even at full concurrent load, so the HPA fires
-  only on heavy scan bursts. For load-following scale-out add a custom metric
-  (`autoscaling.extraMetrics`, needs prometheus-adapter) — e.g.
-  requests-per-second per pod targeted at ~1.5, the measured per-pod saturation
-  point. A PDB (`minAvailable: 2`) and slow scale-down stabilization keep
-  bursts from thrashing the fleet.
+- **HPA owns the replica count** (`autoscaling.enabled`; live G2: min 2 / max 8,
+  `helm/local/values.g2.yaml`). **Read the CPU target against `requests.cpu`:
+  80% × 500m = 400m/pod = 10% of the 4-core limit** — not 80% of the limit. It is
+  **runaway/heavy-scan protection, not load-following**: steady-state CPU sits
+  near ~8% of the *limit* even at full concurrent load, so the HPA fires only on
+  heavy scan bursts. Live G2 14d (2026-12-04..18): two scale-ups, both CPU-caught
+  — 2→4 for two concurrent heavy scans (~0.007 qps, one pod near its 4-core
+  limit → HPA read 390%) and 2→3 for a ~41-query burst (~0.1 qps → 158%). Peak
+  request rate was 0.23 qps/pod.
+- **RPS is not a usable HPA metric for this workload.** One request spans a 10 ms
+  cache hit to a 6.7 s scan, and the fleet ranges from ~0.2 qps/pod (cold/heavy)
+  to 39–46 qps/pod (warm cache, `bench/BENCHMARK.md`). The old "1.5 qps/pod
+  saturation point" was Campaign-1's 4-replica throughput (~6 qps / 4), not a
+  universal target: at G2 traffic (peak 0.23 qps/pod) it would never fire, and on
+  a warm fleet it would pin maxReplicas. `sqlhandler_http_requests_per_second` is
+  not emitted by the server; a custom metric needs prometheus-adapter (not
+  installed) and, if ever added, the leading signal is in-flight queries
+  (1–2/pod), not RPS. `autoscaling.extraMetrics` remains the raw passthrough.
+- A PDB (`minAvailable: 1` on G2; equal to minReplicas=2 would block drains at the
+  floor) and slow scale-down stabilization keep bursts from thrashing the fleet.
 
 ## Campaign 2 — engine & caches, v1.6.0 (2026-09-12)
 

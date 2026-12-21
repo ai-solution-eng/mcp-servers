@@ -1,8 +1,10 @@
-replicaCount: 4
+replicaCount: 2
 autoscaling:
   enabled: true
-  minReplicas: 4
+  minReplicas: 2
   maxReplicas: 8
+  # 80% of the 500m request = 400m/pod (10% of the 4-core limit): scan-burst guard,
+  # not request-volume following. RPS is not a usable signal here (documentation/BENCHMARKS.md).
   targetCPUUtilizationPercentage: 80
   extraMetrics: []
   behavior:
@@ -15,11 +17,11 @@ topologySpread:
   whenUnsatisfiable: ScheduleAnyway
 podDisruptionBudget:
   enabled: true
-  minAvailable: 2
+  minAvailable: 1   # 1, not 2: minAvailable == minReplicas (2) blocks drains at the HPA floor
 terminationGracePeriodSeconds: 90
 image:
   repository: ghcr.io/ai-solution-eng/sqlhandler
-  tag: v4.1.1
+  tag: v4.2.0
   digest: ''
   pullPolicy: IfNotPresent
 backend: s3

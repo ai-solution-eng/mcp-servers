@@ -161,8 +161,8 @@ The philosophy is **one implementation, so semantics cannot drift**:
   registry. Submitting on one pod and polling on another is the classic
   "Unknown job id" outage on a scaled-out deployment (live-seen: a 4-replica
   release where three of four status calls 404'd). The fix is opt-in and
-  additive: point `SQLHANDLER_JOBS_DIR` at a directory every replica can
-  read-write (an RWX PVC) and finished jobs publish state and result there, so
+  additive: point `SQLHANDLER_JOBS_DIR` (chart: `query.jobsDir`) at a directory
+  every replica can read-write (an RWX PVC) and finished jobs publish state and result there, so
   any replica can serve any job and the fetch-once claim holds cluster-wide via
   an atomic claim file. Unset, behaviour is exactly the historical one.
 

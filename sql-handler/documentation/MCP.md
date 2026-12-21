@@ -63,7 +63,8 @@ Grouped by role. **The recommended agent loop** is: `search_tables`/`list_tables
 > clears it). On a scaled-out deployment the stateless HTTP layer may route
 > `query_status` / `query_result` to any replica — without a shared store a
 > poll for a job submitted on another replica returns *"Unknown job id"*. With
-> `SQLHANDLER_JOBS_DIR` (a shared RWX directory — not chart-wired yet) finished jobs
+> `SQLHANDLER_JOBS_DIR` (a shared RWX directory; chart: `query.jobsDir`, e.g. the
+> catalog-store PVC) finished jobs
 > publish state + result to the shared dir, any replica can poll/fetch/cancel,
 > and the fetch-once contract holds cluster-wide (an atomic claim file
 > serializes fetches). A cancel is still owner-only while the job runs — the

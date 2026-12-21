@@ -48,6 +48,7 @@ OPTIONAL_CAPS = (
     "SQLHANDLER_MAX_JOBS_PER_CALLER",
     "SQLHANDLER_MAX_ASYNC_QUERIES_PER_CALLER",
     "SQLHANDLER_SINGLEFLIGHT_TIMEOUT",
+    "SQLHANDLER_JOBS_DIR",
 )
 
 
@@ -121,6 +122,8 @@ def test_cap_overrides_reach_the_pod():
             "query.singleflightTimeout=2",
             "--set",
             "query.fairnessScope=rules",
+            "--set",
+            "query.jobsDir=/var/lib/sqlhandler-catalog/jobs",
         )
     )
     assert data["SQLHANDLER_MAX_CONCURRENT_QUERIES"] == "4"
@@ -137,6 +140,7 @@ def test_cap_overrides_reach_the_pod():
     assert data["SQLHANDLER_SINGLEFLIGHT"] == "0"
     assert data["SQLHANDLER_SINGLEFLIGHT_TIMEOUT"] == "2"
     assert data["SQLHANDLER_FAIRNESS_SCOPE"] == "rules"
+    assert data["SQLHANDLER_JOBS_DIR"] == "/var/lib/sqlhandler-catalog/jobs"
 
 
 def test_values_defaults_match_the_documented_caps():
@@ -165,3 +169,4 @@ def test_values_defaults_match_the_documented_caps():
     assert query["singleflight"] is True
     assert query["singleflightTimeout"] == ""
     assert query["fairnessScope"] == "identity"
+    assert query["jobsDir"] == ""

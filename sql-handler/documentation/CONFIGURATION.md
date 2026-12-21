@@ -85,7 +85,7 @@ Two rules that hold for every variable below:
 | `SQLHANDLER_MAX_JOBS_PER_CALLER` | = `SQLHANDLER_MAX_JOBS` | Per-caller cap on **running** jobs, keyed on the same bucket as the concurrency cap (`SQLHANDLER_FAIRNESS_SCOPE`; `0` = no per-caller check). The global cap still applies on top. Chart: `query.maxJobsPerCaller` (empty = the global cap). |
 | `SQLHANDLER_MAX_ASYNC_QUERIES` / `_PER_CALLER` | `100` / = global | The web UI's `/api/query/async` registry (separate from the MCP job registry above): tracked jobs and the per-caller **running** cap (`0` = no per-caller check). Chart: `query.maxAsyncQueries` / `query.maxAsyncQueriesPerCaller`. |
 | `SQLHANDLER_ASYNC_JOB_TTL` | `900` | Seconds a finished job stays fetchable, shared by the web registry and the MCP jobs registry. |
-| `SQLHANDLER_JOBS_DIR` | unset | Directory every replica can read-write (an RWX PVC). Finished jobs publish state + result there, so **any** replica can serve `query_status`/`query_result`/`query_cancel`; the fetch-once claim is serialised cluster-wide. Unset = the historical in-memory, per-replica behaviour. Image-only (§9) — the multi-replica correctness knob. |
+| `SQLHANDLER_JOBS_DIR` | unset | Directory every replica can read-write (an RWX PVC). Finished jobs publish state + result there, so **any** replica can serve `query_status`/`query_result`/`query_cancel`; the fetch-once claim is serialised cluster-wide. Unset = the historical in-memory, per-replica behaviour. **Chart:** `query.jobsDir` — set it to a directory on the shared RWX volume when replicas can exceed 1 (e.g. `/var/lib/sqlhandler-catalog/jobs`); the multi-replica correctness knob. |
 
 ## 4. Caches and performance
 
@@ -190,12 +190,15 @@ worked around:
 | Capability | Env it needs | Consequence today |
 |---|---|---|
 | Structured error tails | `SQLHANDLER_STRUCTURED_ERRORS` | On by default, so agents already get them; only the *off* switch is unreachable. |
-| Cross-replica async jobs | `SQLHANDLER_JOBS_DIR` | On `replicaCount > 1`, a poll routed to another replica returns *Unknown job id*. **Keep jobs and scale-out apart** until the chart exposes an RWX jobs dir. |
 | Audit log | `SQLHANDLER_AUDIT_LOG` | Off by default; now chart-wired (`security.audit.*`) so enabling it needs values, not a hand-patched Deployment. Off = no per-query compliance trail (metrics still count outcomes). |
 | ADLS / GCS / Delta Sharing backends | `SQLHANDLER_BACKEND=adls`/`gcs`/`sharing` + their options | The image supports them; the chart's `backend:` does not, so they cannot be selected on PCAI. |
 | Raw-format landing zones | `SQLHANDLER_RAW_FORMATS`, `_RAW_MAX_FILE_MB` | On by default in the image; no values key. |
 | Browser SSO (OIDC code flow) | `SQLHANDLER_OIDC_SSO_*` | The resource-server JWT rung (`security.oidc.*`) is wired; the browser flow is not. |
 | Response compression | `SQLHANDLER_COMPRESSION` | gzip is on by default; only the off switch is unreachable. |
+
+Cross-replica async jobs is no longer a gap: the chart wires `SQLHANDLER_JOBS_DIR`
+from `query.jobsDir` — set it to a directory on the shared RWX volume (e.g.
+`/var/lib/sqlhandler-catalog/jobs`); unset keeps the per-replica in-memory registry.
 
 Non-PCAI deployments (a plain Kubernetes cluster, `docker run`, the CLI) set
 any of these directly. That is the developer path, not the deployment path —

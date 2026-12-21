@@ -17,26 +17,33 @@ replicaCount: 1
 
 # -- Horizontal autoscaling -----------------------------------------------------
 # HorizontalPodAutoscaler (autoscaling/v2). Requires metrics-server for the
-# CPU metric. CAUTION, from the same benchmark: steady-state CPU is ~8% of
-# limits even at full concurrent load, so the CPU target below fires only on
-# heavy scan bursts (runaway-query protection) — NOT on request volume. For
-# load-following scale-out add a custom metric (needs prometheus-adapter),
-# e.g. requests-per-second per pod targeted at ~1.5, the measured per-pod
-# saturation point:
-#   extraMetrics:
-#     - type: Pods
-#       pods:
-#         metric:
-#           name: sqlhandler_http_requests_per_second
-#         target:
-#           type: AverageValue
-#           averageValue: "1.5"
+# CPU metric.
+#
+# WHAT THE CPU TARGET MEANS: averageUtilization is a percentage of
+# resources.requests.cpu, not of the limit. With the default 500m request,
+# target 80% = 400m/pod = 10% of the 4-core limit. Steady-state CPU is ~8% of
+# the *limit* even at full concurrent load, so this metric is a heavy-scan /
+# runaway guard, not a load follower. Live G2 evidence (14d, 2026-12-04..18):
+# the HPA fired twice — 2->4 for two concurrent heavy scans (~0.007 qps, one
+# pod near its 4-core limit) and 2->3 for a ~41-query burst (~0.1 qps); peak
+# request rate was 0.23 qps/pod.
+#
+# RPS IS NOT A WORKING ALTERNATIVE HERE: one "request" spans a 10 ms cache hit
+# and a 6.7 s scan, and the fleet ranges from ~0.2 qps/pod (cold/heavy) to
+# 39-46 qps/pod (warm cache). Any single RPS target either never fires or pins
+# maxReplicas. The old sqlhandler_http_requests_per_second name was never
+# emitted by the server; do not reintroduce it. extraMetrics takes raw
+# autoscaling/v2 metrics (the chart appends them verbatim) — if a custom metric
+# is ever wanted, it needs prometheus-adapter (not installed on G2) and the
+# leading signal is in-flight queries (1-2/pod), not RPS. See
+# documentation/BENCHMARKS.md "HPA owns the replica count".
 autoscaling:
   enabled: false
   minReplicas: 2
   maxReplicas: 8
   targetCPUUtilizationPercentage: 80
-  # Raw extra HPA metrics appended verbatim (autoscaling/v2 schema).
+  # Raw extra HPA metrics appended verbatim (autoscaling/v2 schema). Needs a
+  # custom-metrics provider (prometheus-adapter / KEDA); none is installed.
   extraMetrics: []
   behavior:
     # Scale-up reacts quickly; scale-down is deliberately slow so a burst of
@@ -65,7 +72,7 @@ image:
   # GitHub Container Registry (ghcr.io/ai-solution-eng/...) — same registry as
   # the sibling PCAI apps and the deploy-toromont values file.
   repository: ghcr.io/ai-solution-eng/sqlhandler
-  tag: v4.1.1
+  tag: v4.2.0
   # Optional: pin by digest for production (e.g. "sha256:abcd...").
   digest: ""
   pullPolicy: IfNotPresent
@@ -198,6 +205,15 @@ query:
   # Tracked async jobs (MCP query_submit + /api/jobs) and per-caller running cap.
   maxJobs: "8"
   maxJobsPerCaller: ""
+  # Shared async-job store (SQLHANDLER_JOBS_DIR). Empty = per-replica in-memory
+  # registry: on a scaled-out deployment a poll for a job submitted on another
+  # replica returns "Unknown job id". Set to a directory every replica mounts
+  # read-write (an RWX PVC) so finished jobs publish state + result there and any
+  # replica can serve query_status/query_result/query_cancel. The RWX catalog store
+  # can back it: /var/lib/sqlhandler-catalog/jobs (requires
+  # semanticCatalog.store.enabled + ReadWriteMany). An unusable path degrades to
+  # the in-memory store with a warning; it never breaks job submission.
+  jobsDir: ""
   # Web UI /api/query/async registry: tracked jobs and per-caller running cap.
   maxAsyncQueries: "100"
   maxAsyncQueriesPerCaller: ""

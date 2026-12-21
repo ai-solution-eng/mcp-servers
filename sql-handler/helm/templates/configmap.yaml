@@ -198,6 +198,11 @@ data:
   {{- with .Values.query.maxJobsPerCaller }}
   SQLHANDLER_MAX_JOBS_PER_CALLER: {{ . | quote }}
   {{- end }}
+  {{- with .Values.query.jobsDir }}
+  # Cross-replica async-job store: needs a directory every replica can read-write
+  # (e.g. the RWX catalog-store PVC). Empty/unset keeps the per-replica registry.
+  SQLHANDLER_JOBS_DIR: {{ . | quote }}
+  {{- end }}
   SQLHANDLER_MAX_ASYNC_QUERIES: {{ .Values.query.maxAsyncQueries | quote }}
   {{- with .Values.query.maxAsyncQueriesPerCaller }}
   SQLHANDLER_MAX_ASYNC_QUERIES_PER_CALLER: {{ . | quote }}
