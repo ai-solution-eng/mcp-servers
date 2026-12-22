@@ -857,6 +857,8 @@ async def me_page(request):
     )
     private_rows = "".join(
         "<div style='display:flex;gap:12px;align-items:center;padding:6px 0;border-top:1px solid var(--border)'>"
+        f"<input type=checkbox name=names value='{html.escape(s.name)}' "
+        f"aria-label='select {html.escape(s.name)}' style='margin:0;accent-color:var(--primary)'>"
         f"<a href='/skills/{visibility_mod.skill_id(s, identity)}' style='min-width:200px'>{html.escape(s.name)}</a>"
         f"<span class=desc style='flex:1'>{html.escape(s.description[:90])}</span>"
         f"<a class=btn href='/me/private/{html.escape(s.name)}/edit'>Edit</a>"
@@ -876,7 +878,19 @@ async def me_page(request):
     )
     private_block = (
         f"<div class=panel><h3>Private skills ({len(private)})</h3>"
-        + (private_rows or "<p>None yet. A private skill is visible to you alone and never lands in git.</p>")
+        + (
+            "<form method=post action='/me/private/bulk-delete'>"
+            "<div style='display:flex;gap:12px;align-items:center;padding:6px 0;border-top:1px solid var(--border)'>"
+            "<input type=checkbox id=all-private style='margin:0;accent-color:var(--primary)'>"
+            "<label for=all-private style='color:var(--muted);font-size:13px'>Select all</label>"
+            "<button class=toggle type=submit style='margin-left:auto'>Delete selected</button></div>"
+            f"{private_rows}</form>"
+            "<script>const all=document.getElementById('all-private');"
+            "if(all){const boxes=()=>document.querySelectorAll('input[name=names]');"
+            "all.addEventListener('change',()=>boxes().forEach(c=>c.checked=all.checked));}</script>"
+            if private
+            else "<p>None yet. A private skill is visible to you alone and never lands in git.</p>"
+        )
         + "<p><a class=btn href='/me/private/new'>New private skill</a></p></div>"
     )
 
@@ -895,11 +909,20 @@ def _key_page(request, identity: str, key: str, *, rotated: bool):
     body = (
         f"<h2>Token {verb}</h2>"
         "<p class=desc>This is the only time the full token is shown. Store it now.</p>"
-        f"<code class=key>{html.escape(key)}</code>"
+        f"<code class=key id=token>{html.escape(key)}</code>"
+        "<div class=actions>"
+        "<button class=btn id=copy-token type=button>copy token</button>"
+        "<a class=btn href='/me'>back to you</a>"
+        "</div>"
         "<div class=banner>Configure your agent with it:<br>"
         f"<code>X-API-Key: {html.escape(key[:14])}…</code> — or "
         "<code>Authorization: Bearer …</code></div>"
-        "<a class=btn href='/me'>back to you</a>"
+        "<script>document.getElementById('copy-token').onclick=async()=>{"
+        "const b=document.getElementById('copy-token');"
+        "try{await navigator.clipboard.writeText(document.getElementById('token').textContent);"
+        "b.textContent='copied';setTimeout(()=>b.textContent='copy token',1200)}"
+        "catch(e){b.textContent='copy failed';setTimeout(()=>b.textContent='copy token',1600)}};"
+        "</script>"
     )
     return _page("token", _shell(state, identity, None, body), identity)
 
@@ -1208,6 +1231,43 @@ async def private_delete(request):
     return RedirectResponse("/me", status_code=303)
 
 
+async def private_bulk_delete(request):
+    """Delete several private skills after an explicit confirmation page."""
+    from starlette.responses import RedirectResponse
+
+    state = state_mod.current_state()
+    identity = identity_of(request)
+    if identity is None:
+        return _signed_out(state, "delete private skills")
+    form = await request.form()
+    existing = {s.name for s in visibility_mod.private_skills(identity)}
+    selected: list[str] = []
+    for raw in form.getlist("names"):
+        name = str(raw).strip()
+        if name and name in existing and name not in selected:
+            selected.append(name)
+    if not selected:
+        return RedirectResponse("/me", status_code=303)
+    if not str(form.get("confirm") or ""):
+        items = "".join(f"<li><code>{html.escape(name)}</code></li>" for name in selected)
+        hidden = "".join(
+            f"<input type=hidden name=names value='{html.escape(name)}'>" for name in selected
+        )
+        body = (
+            f"<h2>Delete {len(selected)} private skill(s)?</h2>"
+            "<p class=desc>This removes the skills and their version history. It cannot be undone.</p>"
+            f"<ul>{items}</ul>"
+            "<form method=post action='/me/private/bulk-delete'>"
+            f"{hidden}<input type=hidden name=confirm value=1>"
+            "<button class=toggle type=submit>Delete</button> "
+            "<a class=btn href='/me'>cancel</a></form>"
+        )
+        return _page("delete private skills", _shell(state, identity, None, body), identity)
+    for name in selected:
+        private_mod.delete(identity, name)
+    return RedirectResponse("/me", status_code=303)
+
+
 async def me_sync(request):
     """Fetch the latest main and swap it in. Any signed-in person may do this:
     the swap is atomic and idempotent, and it is what makes a git merge visible."""
@@ -1300,6 +1360,7 @@ def build_ui_routes() -> list:
         Route("/me/skills", save_skills, methods=["POST"]),
         Route("/me/private/new", private_new),
         Route("/me/private", private_create, methods=["POST"]),
+        Route("/me/private/bulk-delete", private_bulk_delete, methods=["POST"]),
         Route("/me/private/{name}/edit", private_edit),
         Route("/me/private/{name}/delete", private_delete_page),
         Route("/me/private/{name}/delete", private_delete, methods=["POST"]),

@@ -101,7 +101,7 @@ available in the UI.
 | `GET /skills/{name}` | skill page; files are clickable |
 | `GET /skills/{name}/file/{path}` | read-only file viewer: markdown rendered, images previewed, text/code shown escaped, binaries download; `?raw=1` serves the bytes |
 | `GET /skills/{name}/raw` | raw `SKILL.md` body |
-| `GET /me` | your identity, token panel, disabled list, private skills |
+| `GET /me` | your identity, token panel (copy button on mint), disabled list, private skills (edit / bulk delete) |
 | `POST /me/token` · `POST /me/token/rotate` | mint / rotate your token (shown once) |
 | `POST /skills/{name}/toggle` | disable/enable for yourself |
 | `GET /api/me` | JSON state for the above |
@@ -163,11 +163,11 @@ A release moves the image and the chart together:
 1. Bump `pyproject.toml`'s version and `helm/Chart.yaml`'s `appVersion` when
    the image changes; bump `helm/values.yaml`'s `image.tag` to match. The chart
    `version` moves independently — a values-only change bumps only that
-   (for example chart `0.7.2` with appVersion `v0.7.1`).
+   (for example chart `0.7.3` with appVersion `v0.7.2`).
 2. Build for the cluster architecture and push:
-   `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.7.1 .`
+   `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.7.2 .`
    Keep the GHCR package public (or set `imagePullSecrets`).
-3. `helm package helm` → `skills-mcp-0.7.2.tgz`; upload it to ChartMuseum.
+3. `helm package helm` → `skills-mcp-0.7.3.tgz`; upload it to ChartMuseum.
    ChartMuseum will not overwrite an existing chart version, so a new image
    needs a new chart version.
 4. Update the EzAppConfig: `spec.chartVersion` to the new chart version and,

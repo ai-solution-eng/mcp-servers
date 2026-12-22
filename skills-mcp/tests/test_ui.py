@@ -274,6 +274,7 @@ def test_routes_present_by_default() -> None:
         "/me/skills",
         "/me/private/new",
         "/me/private",
+        "/me/private/bulk-delete",
         "/me/private/{name}/edit",
         "/me/private/{name}/delete",
         "/me/private/{name}/delete",
@@ -339,6 +340,16 @@ def test_mint_shows_the_key_once_and_allows_more(tmp_path, monkeypatch) -> None:
     again = run(ui.me_token(make_request("/me/token", headers=headers)))
     assert again.status_code == 200
     assert len(prefs.keys("alice")) == 2
+
+
+def test_minted_token_page_has_a_copy_button(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    headers = _trusted(monkeypatch)
+    response = run(ui.me_token(make_request("/me/token", headers=headers)))
+    body = response.body.decode()
+    assert "id=copy-token" in body
+    assert "navigator.clipboard.writeText" in body
+    assert "id=token" in body
 
 
 def test_mint_with_an_expiry_date(tmp_path, monkeypatch) -> None:
@@ -498,6 +509,49 @@ def test_private_rejects_a_bad_name(tmp_path, monkeypatch) -> None:
     )
     body = run(ui.private_create(request)).body.decode()
     assert "lowercase letters" in body
+
+
+def test_me_private_list_offers_multiselect_delete(tmp_path, monkeypatch) -> None:
+    from skills_mcp import private
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "one", "First.", "body one")
+    private.create("alice", "two", "Second.", "body two")
+
+    body = run(ui.me_page(make_request("/me", headers=headers))).body.decode()
+    assert "id=all-private" in body
+    assert "name=names value='one'" in body
+    assert "name=names value='two'" in body
+    assert "Delete selected" in body
+
+
+def test_bulk_delete_requires_confirmation_and_deletes_selected(tmp_path, monkeypatch) -> None:
+    from skills_mcp import private, visibility
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "one", "First.", "body one")
+    private.create("alice", "two", "Second.", "body two")
+
+    ask = form_request("/me/private/bulk-delete", [("names", "one"), ("names", "two")], headers)
+    page = run(ui.private_bulk_delete(ask))
+    assert page.status_code == 200
+    text = page.body.decode()
+    assert "Delete 2 private skill(s)?" in text
+    assert "name=confirm" in text
+    assert [s.name for s in visibility.private_skills("alice")] == ["one", "two"]
+
+    confirm = form_request(
+        "/me/private/bulk-delete",
+        [("names", "one"), ("names", "two"), ("confirm", "1")],
+        headers,
+    )
+    response = run(ui.private_bulk_delete(confirm))
+    assert response.status_code == 303
+    assert visibility.private_skills("alice") == []
 
 
 def test_edit_and_delete_a_private_skill(tmp_path, monkeypatch) -> None:
