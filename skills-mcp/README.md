@@ -158,16 +158,26 @@ curl -s -X POST localhost:9101/mcp \
 Import it as an EzAppConfig. The server needs **zero Kubernetes RBAC**: it reads
 files, not the cluster.
 
+### Keeping private skills across a reinstall
+
+The chart-created PVC carries `helm.sh/resource-policy: keep`, so uninstalling
+the app leaves it in place; a reinstall finds it by name and reuses it
+(`lookup` in `pvc.yaml`), so private skills, disabled lists and token hashes
+survive. This only holds while the **namespace** (and the PVC) survives:
+deleting the namespace or the PVC still wipes the data. If your app-delete flow
+removes the namespace, back up the PVC first or set `persistence.existingClaim`
+to a PVC you manage separately.
+
 A release moves the image and the chart together:
 
 1. Bump `pyproject.toml`'s version and `helm/Chart.yaml`'s `appVersion` when
    the image changes; bump `helm/values.yaml`'s `image.tag` to match. The chart
    `version` moves independently — a values-only change bumps only that
-   (for example chart `0.7.4` with appVersion `v0.7.3`).
+   (for example chart `0.7.5` with appVersion `v0.7.3`).
 2. Build for the cluster architecture and push:
    `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.7.3 .`
    Keep the GHCR package public (or set `imagePullSecrets`).
-3. `helm package helm` → `skills-mcp-0.7.4.tgz`; upload it to ChartMuseum.
+3. `helm package helm` → `skills-mcp-0.7.5.tgz`; upload it to ChartMuseum.
    ChartMuseum will not overwrite an existing chart version, so a new image
    needs a new chart version.
 4. Update the EzAppConfig: `spec.chartVersion` to the new chart version and,

@@ -69,6 +69,9 @@ state:
   # probe CIDRs to enforce that.
   trustProxyIdentity: "true"
 
+# The chart-created claim carries helm.sh/resource-policy: keep and is looked
+# up by name on install, so uninstalling/reinstalling the app reuses the same
+# PVC. Deleting the namespace (or the PVC itself) still deletes private skills.
 persistence:
   enabled: true
   size: 1Gi

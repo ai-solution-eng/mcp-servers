@@ -6,12 +6,18 @@ also lives under /data, so a refresh survives a restart.
 ReadWriteOnce is correct for deployment.replicaCount: 1. Two or more replicas
 need an RWX class (and the state files become shared, so revisit the locks).
 */}}
-{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+{{- $claimName := printf "%s-data" .Values.deployment.name }}
+{{- $existing := lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claimName }}
+{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) (not $existing) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ .Values.deployment.name }}-data
+  name: {{ $claimName }}
   namespace: {{ .Release.Namespace }}
+  annotations:
+    # Data must outlive the app: an uninstall leaves this claim behind, and a
+    # reinstall re-uses it (the lookup above skips creating a duplicate).
+    helm.sh/resource-policy: keep
   labels:
     app: {{ .Values.deployment.appName }}
 spec:
