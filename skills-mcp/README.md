@@ -39,12 +39,14 @@ and read-only.
 `{path, bytes, sha256, local_path, source, url, expires_at}` — and a
 `provenance` entry for `.skills/<skill>/.source.json`. Each URL is a
 short-lived (5 min) HMAC-signed link scoped to one item and the caller's
-visibility. The agent's machine curls files to their `local_path` (always
-under the project's `.skills/<skill>/`) and verifies `sha256` before running;
-the source never enters the model's context.
+visibility. The agent's machine resolves each `local_path` against the
+**current project root** (its working directory) — so everything lands under
+that project's `.skills/<skill>/` — and verifies `sha256` before running; the
+source never enters the model's context.
 
-- `local_path` keeps the skill name on disk. Everything for a skill lives
-  together under `.skills/<skill>/`; the provenance manifest records the skill,
+- `local_path` is relative to the project root and keeps the skill name on
+  disk. Everything for a skill lives together under `.skills/<skill>/`; the
+  provenance manifest records the skill,
   tier, `fetched_at`, the `source` block (origin/ref/commit), and each file's
   path, hash and local path. Save it at `.skills/<skill>/.source.json`.
 - The link base is `SKILLS_PUBLIC_URL`, else `https://<MCP_HOSTNAME>`. It must

@@ -26,6 +26,9 @@ helm/local/*
 !helm/local/README.md
 !helm/local/values.example.yaml
 
+# downloaded skill artifacts (local consumer / test project)
+/.skills/
+
 # OS/editor
 .DS_Store
 
