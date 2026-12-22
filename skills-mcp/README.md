@@ -14,7 +14,7 @@ description, and instructions. The skills themselves stay files in git
 | Tool | What it does |
 | --- | --- |
 | `list_skills()` | every visible skill: `name`, `description`, `has_files`, `tier`; private rows add `version`; plus `count` + `source` |
-| `get_skill(name, tier?)` | that skill's full markdown, its `files`, resolvable `related` skills; private skills also return `version` + `sha256`. Pass `tier` (`"team"` / `"private"`) when a name exists in both tiers |
+| `get_skill(name, tier?)` | that skill's full markdown, its `files`, resolvable `related` skills, and signed `downloads` links for team files; private skills also return `version` + `sha256`. Pass `tier` (`"team"` / `"private"`) when a name exists in both tiers |
 | `get_skill_file(name, path, tier?)` | one file inside a skill (utf8 or base64); same optional `tier` |
 | `create_private_skill(name, description, body)` | create **your** private skill at `v1`; refuses an exact private-name collision; never updates |
 | `update_private_skill(name, description, body, expected_version)` | append a new version when `expected_version` matches the current one; stale → conflict; no delete |
@@ -32,6 +32,24 @@ existing private skill; genuinely new → create. The server only refuses an
 exact private-name collision. Both write tools need a **named identity** (a
 personal/minted key or an SSO session); the shared operator key is anonymous
 and read-only.
+
+## File delivery (team skills)
+
+`get_skill` returns a `downloads` entry per team-skill file:
+`{path, bytes, sha256, url, expires_at}`. The URL is a short-lived (5 min)
+HMAC-signed link scoped to one file and the caller's visibility; the agent's
+machine `curl`s it, verifies the `sha256`, and runs the script locally — the
+source never enters the model's context.
+
+- The link base is `SKILLS_PUBLIC_URL`, else `https://<MCP_HOSTNAME>`. It must
+  be reachable from the user's machine. `/files/*` is not behind SSO (the signed
+  token is the auth); keep it out of the edge AuthorizationPolicy path list.
+- If the file changed since `get_skill`, the endpoint returns **409** — call
+  `get_skill` again for a fresh link and hash.
+- Ask the user before writing to disk or running anything. The server only
+  serves bytes; it never executes them.
+- Private-skill files are not delivered yet. `get_skill_file` remains for
+  reading small docs inline; prefer `downloads` + local execution for scripts.
 
 ## How team skills get in
 
@@ -122,7 +140,9 @@ curl -s -X POST localhost:9101/mcp \
 | `SKILLS_REFRESH_INTERVAL_S` | `14400` | 4 h timer. `0` disables it (the endpoint still works). |
 | `SKILLS_ROOT` | `/data` | Where `releases/` and the `skills-current` symlink live. |
 | `SKILLS_BUNDLED_ROOT` | `/opt/skills-bundled` | The snapshot baked into the image. |
-| `MCP_HOSTNAME` | *(chart sets it)* | Pinned public FQDN. **Required when gateway-fronted** or every request is a 421. |
+| `MCP_HOSTNAME` | *(chart sets it)* | Pinned public FQDN. **Required when gateway-fronted** or every request is a 421. Also the default base for signed file-download links. |
+| `SKILLS_PUBLIC_URL` | *(derived)* | Explicit base URL for file-download links. Default: `https://<MCP_HOSTNAME>`, else `http://127.0.0.1:9101`. |
+| `SKILLS_DOWNLOAD_SECRET` | *(ephemeral)* | Optional HMAC key for signed download tokens. Default: random per process; set a shared value if you run more than one replica. |
 
 ## Deploy
 
@@ -133,11 +153,11 @@ files, not the cluster.
 A release moves the image and the chart together:
 
 1. Bump `pyproject.toml`'s version, `helm/values.yaml`'s `image.tag`, and
-   `helm/Chart.yaml`'s `version` + `appVersion` (for example `0.6.1` / `v0.6.1`).
+   `helm/Chart.yaml`'s `version` + `appVersion` (for example `0.7.0` / `v0.7.0`).
 2. Build for the cluster architecture and push:
-   `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.6.1 .`
+   `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.7.0 .`
    Keep the GHCR package public (or set `imagePullSecrets`).
-3. `helm package helm` → `skills-mcp-0.6.1.tgz`; upload it to ChartMuseum.
+3. `helm package helm` → `skills-mcp-0.7.0.tgz`; upload it to ChartMuseum.
    ChartMuseum will not overwrite an existing chart version, so a new image
    needs a new chart version.
 4. Update the EzAppConfig: `spec.chartVersion` to the new chart version and,
