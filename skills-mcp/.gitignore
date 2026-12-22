@@ -12,7 +12,7 @@ __pycache__/
 # build output
 *.tgz
 # ...except the packaged chart: it is the release artifact other sites import
-!skills-mcp-0.7.0.tgz
+!skills-mcp-0.7.1.tgz
 dist/
 build/
 

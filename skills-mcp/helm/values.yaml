@@ -63,9 +63,11 @@ skills:
 state:
   dir: /data/state
   privateDir: /data/private
-  # "true" = believe X-Forwarded-User from the SSO proxy. Requires a
-  # NetworkPolicy limiting ingress to that proxy — never expose the pod directly.
-  trustProxyIdentity: "false"
+  # "true" = believe X-Forwarded-User from the SSO proxy. Default for the
+  # PCAI install (the browser UI sits behind oauth2-proxy). Safe only when the
+  # pod is not directly reachable: enable networkPolicy with the cluster's
+  # probe CIDRs to enforce that.
+  trustProxyIdentity: "true"
 
 persistence:
   enabled: true
@@ -123,12 +125,12 @@ proxy: {}
 # ---------------------------------------------------------------------------
 # A CUSTOM AuthorizationPolicy on the ingress gateway makes oauth2-proxy
 # authenticate the request before it reaches this app, then inject the identity
-# headers. Safe ONLY together with networkPolicy.enabled (otherwise an
-# in-cluster caller can bypass the edge and forge the header).
+# headers. Defaults are set for the PCAI install; the pod still trusts those
+# headers (state.trustProxyIdentity), so enable networkPolicy for the hard lock.
 ezua:
-  enabled: false
+  enabled: true
   authorizationPolicy:
-    enabled: false
+    enabled: true
     namespace: istio-system
     providerName: oauth2-proxy        # the ext_authz provider in Istio's MeshConfig
     gatewayLabels:

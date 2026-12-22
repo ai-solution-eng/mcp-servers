@@ -152,12 +152,14 @@ files, not the cluster.
 
 A release moves the image and the chart together:
 
-1. Bump `pyproject.toml`'s version, `helm/values.yaml`'s `image.tag`, and
-   `helm/Chart.yaml`'s `version` + `appVersion` (for example `0.7.0` / `v0.7.0`).
+1. Bump `pyproject.toml`'s version and `helm/Chart.yaml`'s `appVersion` when
+   the image changes; bump `helm/values.yaml`'s `image.tag` to match. The chart
+   `version` moves independently — a values-only change bumps only that
+   (for example chart `0.7.1` with appVersion `v0.7.0`).
 2. Build for the cluster architecture and push:
    `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.7.0 .`
    Keep the GHCR package public (or set `imagePullSecrets`).
-3. `helm package helm` → `skills-mcp-0.7.0.tgz`; upload it to ChartMuseum.
+3. `helm package helm` → `skills-mcp-0.7.1.tgz`; upload it to ChartMuseum.
    ChartMuseum will not overwrite an existing chart version, so a new image
    needs a new chart version.
 4. Update the EzAppConfig: `spec.chartVersion` to the new chart version and,
