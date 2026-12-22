@@ -84,13 +84,20 @@ def test_get_skill_exposes_signed_download_links(tmp_path: Path) -> None:
     assert entry["sha256"] == hashlib.sha256(b"print('ok')\n").hexdigest()
     assert entry["url"].startswith("https://skills.example/files/")
     assert entry["expires_at"].endswith("Z")
+    assert entry["local_path"] == ".skills/alpha/scripts/check.py"
+    assert entry["source"]["origin"] == "test"
+    assert entry["source"]["ref"] == "deadbeef"
 
     token = entry["url"].rsplit("/", 1)[1]
     claims = delivery.verify_token(token)
+    assert claims["kind"] == "file"
     assert claims["tier"] == "team"
     assert claims["skill"] == "alpha"
     assert claims["path"] == "scripts/check.py"
     assert claims["sha256"] == entry["sha256"]
+
+    assert payload["provenance"]["local_path"] == ".skills/alpha/.source.json"
+    assert payload["provenance"]["source"]["ref"] == "deadbeef"
 
 
 def test_download_endpoint_serves_the_file_and_hash(tmp_path: Path) -> None:
@@ -109,13 +116,40 @@ def test_download_endpoint_serves_the_file_and_hash(tmp_path: Path) -> None:
     assert response.headers["x-content-type-options"] == "nosniff"
 
 
+def test_provenance_manifest_is_downloadable_and_matches(tmp_path: Path) -> None:
+    write_skill(tmp_path, "alpha", files={"run.py": "print(1)", "reference.md": "# Ref\n"})
+    use(tmp_path)
+    payload = get_payload("alpha")
+    entry = payload["provenance"]
+    token = entry["url"].rsplit("/", 1)[1]
+
+    response = download(token)
+    assert response.status_code == 200
+    assert response.media_type == "application/json"
+    assert response.headers["content-disposition"] == 'attachment; filename=".source.json"'
+    assert response.headers["x-content-sha256"] == entry["sha256"]
+    assert hashlib.sha256(response.body).hexdigest() == entry["sha256"]
+
+    doc = json.loads(response.body)
+    assert doc["skill"] == "alpha"
+    assert doc["tier"] == "team"
+    assert doc["local_root"] == ".skills/alpha"
+    assert doc["source"]["ref"] == "deadbeef"
+    assert doc["fetched_at"].endswith("Z")
+    assert {item["path"] for item in doc["files"]} == {"run.py", "reference.md"}
+    for item in doc["files"]:
+        assert item["local_path"] == f".skills/alpha/{item['path']}"
+        assert item["sha256"]
+
+
 def test_tampered_and_expired_links_are_refused(tmp_path: Path) -> None:
     write_skill(tmp_path, "alpha", files={"run.py": "print(1)"})
     use(tmp_path)
     entry = get_payload("alpha")["downloads"][0]
     token = entry["url"].rsplit("/", 1)[1]
 
-    tampered = token[:-1] + ("A" if token[-1] != "A" else "B")
+    body, signature = token.rsplit(".", 1)
+    tampered = body + "." + ("A" if signature[0] != "A" else "B") + signature[1:]
     assert download(tampered).status_code == 401
     claims = delivery.verify_token(token)
     expired = delivery.make_token(claims, expires_at=int(time.time()) - 1)
@@ -125,14 +159,17 @@ def test_tampered_and_expired_links_are_refused(tmp_path: Path) -> None:
 def test_file_changed_after_manifest_returns_409(tmp_path: Path) -> None:
     write_skill(tmp_path, "alpha", files={"run.py": "print(1)"})
     use(tmp_path)
-    old = get_payload("alpha")["downloads"][0]
+    old_payload = get_payload("alpha")
+    old = old_payload["downloads"][0]
     old_token = old["url"].rsplit("/", 1)[1]
+    old_provenance_token = old_payload["provenance"]["url"].rsplit("/", 1)[1]
 
     (tmp_path / "skills" / "alpha" / "run.py").write_text("print(2)", encoding="utf-8")
     changed = download(old_token)
     assert changed.status_code == 409
     assert b"print(1)" not in changed.body
     assert b"print(2)" not in changed.body
+    assert download(old_provenance_token).status_code == 409
 
     new = get_payload("alpha")["downloads"][0]
     fresh = download(new["url"].rsplit("/", 1)[1])
@@ -145,7 +182,7 @@ def test_a_link_stops_working_when_its_owner_disables_the_skill(tmp_path: Path) 
     write_skill(tmp_path, "alpha", files={"run.py": "print(1)"})
     use(tmp_path)
     skill = server.current_state().catalog.get("alpha")
-    entry = delivery.file_downloads(skill, "alice")[0]
+    entry = delivery.build(skill, "alice", {})[0][0]
     token = entry["url"].rsplit("/", 1)[1]
 
     prefs.set_disabled("alice", "github:alpha", True)
@@ -163,4 +200,4 @@ def test_private_skills_do_not_get_download_links(tmp_path: Path) -> None:
         source_path="private",
         files=("helper.py",),
     )
-    assert delivery.file_downloads(skill, "alice") == []
+    assert delivery.build(skill, "alice", {}) == ([], None)

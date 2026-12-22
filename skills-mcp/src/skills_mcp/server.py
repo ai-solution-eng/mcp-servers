@@ -98,10 +98,12 @@ private copy can share a name; if a bare name is ambiguous, call get_skill again
 with the same name and `tier="team"` or `tier="private"`. get_skill reads a
 skill; get_skill_file reads a file inside one (it takes the same optional tier).
 
-Team-skill files also appear in get_skill's `downloads` with a short-lived URL
-and sha256. For a script, download it to the local project, verify the hash,
-and run it there; ask the user before writing to disk or running it. Do not
-paste a script into context just to run it.
+Team-skill files appear in get_skill's `downloads`; each entry carries a
+`local_path` (.skills/<skill>/<path>), sha256, source, and a short-lived URL.
+Save each file at its local_path and verify its sha256. Save `provenance` at
+its local_path (.skills/<skill>/.source.json) so the origin stays with the
+files. For scripts, download and run them locally; ask the user before writing
+to disk or running anything. Do not paste a script into context just to run it.
 
 Private skills:
 - update_private_skill changes an existing private skill: read it with get_skill
@@ -330,14 +332,16 @@ async def get_skill(name: str, tier: str | None = None) -> str:
     unique; an invalid tier is an error.
 
     "downloads" carries short-lived signed URLs for team-skill files:
-    [{"path", "bytes", "sha256", "url", "expires_at"}]. Download a script to
-    the user's project, verify the sha256, then run it locally — do not paste
-    the source into context. Ask the user before writing to disk or running it.
+    [{"path", "bytes", "sha256", "local_path", "source", "url", "expires_at"}].
+    "provenance" (when there are files) is a signed link for
+    .skills/<skill>/.source.json. Save each file at its local_path, save the
+    provenance file at its local_path, verify the sha256, then run locally —
+    do not paste source into context. Ask the user before writing or running.
 
     Returns JSON: {"name", "tier", "description", "body", "files", "related",
-    "base_uri", "source", "downloads"}, plus "version" and "sha256" for a
-    private skill (pass that version to update_private_skill), or
-    {"error", "valid_names"} for an unknown skill.
+    "base_uri", "source", "downloads", "provenance"?}, plus "version" and
+    "sha256" for a private skill (pass that version to update_private_skill),
+    or {"error", "valid_names"} for an unknown skill.
     """
     try:
         state = current_state()
@@ -365,6 +369,7 @@ async def get_skill(name: str, tier: str | None = None) -> str:
             return _unknown_skill(name, identity, clean_tier)
         skill = found[0]
         _note("get_skill", skill=skill.name)
+        downloads, provenance = delivery_mod.build(skill, identity, state.source.as_dict())
         payload = {
             "name": skill.name,
             "description": skill.description,
@@ -374,8 +379,10 @@ async def get_skill(name: str, tier: str | None = None) -> str:
             "base_uri": f"skill://{skill.name}/",
             "source": state.source.as_dict(),
             "tier": _tier(skill),
-            "downloads": delivery_mod.file_downloads(skill, identity),
+            "downloads": downloads,
         }
+        if provenance is not None:
+            payload["provenance"] = provenance
         if skill.source_path == "private" and identity:
             current = private_mod.read(identity, skill.name)
             if current:
@@ -661,9 +668,10 @@ def _related(skill: Skill, catalog: Catalog, allowed: set[str] | None = None) ->
 
 
 async def _download_file(request):
-    """GET /files/{token}: serve one file promised by a signed get_skill link.
+    """GET /files/{token}: serve one file (or its provenance manifest) promised
+    by a signed get_skill link.
 
-    The token is the credential (short-lived, one file). Re-check that the skill
+    The token is the credential (short-lived, one item). Re-check that the skill
     is still visible to the token's identity and that the bytes match the
     sha256 the caller was promised; a 409 means "call get_skill again".
     """
@@ -677,20 +685,53 @@ async def _download_file(request):
             {"error": str(exc), "hint": "call get_skill again for a fresh download link"},
             status_code=401,
         )
+    kind = str(payload.get("kind") or "file")
     tier = str(payload.get("tier") or "")
     name = str(payload.get("skill") or "")
-    path = str(payload.get("path") or "")
     expected = str(payload.get("sha256") or "")
     identity = str(payload.get("sub") or "") or None
-    if tier != "team" or not name or not path or not expected:
+    if tier != "team" or not name or not expected:
         return JSONResponse({"error": "download link is not valid"}, status_code=401)
 
     _verdict, found = visibility_mod.resolve(name, identity, tier=tier)
     if not found:
         return JSONResponse({"error": "skill is not available"}, status_code=404)
+    skill = found[0]
+
+    if kind == "provenance":
+        try:
+            fetched_at = int(payload.get("fetched_at") or 0)
+        except (TypeError, ValueError):
+            fetched_at = 0
+        if fetched_at <= 0:
+            return JSONResponse({"error": "download link is not valid"}, status_code=401)
+        data = delivery_mod.provenance_bytes(skill, current_state().source.as_dict(), fetched_at)
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != expected:
+            return JSONResponse(
+                {
+                    "error": "provenance changed since the link was issued",
+                    "hint": "call get_skill again for a fresh link and sha256",
+                },
+                status_code=409,
+            )
+        response = Response(content=data, media_type="application/json")
+        response.headers["Content-Disposition"] = 'attachment; filename=".source.json"'
+        response.headers["X-Skill-Name"] = skill.name
+        response.headers["X-Skill-Tier"] = tier
+        response.headers["X-Content-SHA256"] = actual
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    if kind != "file":
+        return JSONResponse({"error": "download link is not valid"}, status_code=401)
+    path = str(payload.get("path") or "")
+    if not path:
+        return JSONResponse({"error": "download link is not valid"}, status_code=401)
     try:
         relative, data = file_access.read_skill_file(
-            found[0], path, max_bytes=delivery_mod.MAX_DOWNLOAD_BYTES
+            skill, path, max_bytes=delivery_mod.MAX_DOWNLOAD_BYTES
         )
     except file_access.FileAccessError as exc:
         status = 413 if exc.code == "too_large" else 404
@@ -708,6 +749,9 @@ async def _download_file(request):
     safe_name = relative.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
     response = Response(content=data, media_type="application/octet-stream")
     response.headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    response.headers["X-Skill-Name"] = skill.name
+    response.headers["X-Skill-Tier"] = tier
+    response.headers["X-Skill-Path"] = relative.as_posix()
     response.headers["X-Content-SHA256"] = actual
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Cache-Control"] = "no-store"

@@ -36,16 +36,22 @@ and read-only.
 ## File delivery (team skills)
 
 `get_skill` returns a `downloads` entry per team-skill file:
-`{path, bytes, sha256, url, expires_at}`. The URL is a short-lived (5 min)
-HMAC-signed link scoped to one file and the caller's visibility; the agent's
-machine `curl`s it, verifies the `sha256`, and runs the script locally — the
-source never enters the model's context.
+`{path, bytes, sha256, local_path, source, url, expires_at}` — and a
+`provenance` entry for `.skills/<skill>/.source.json`. Each URL is a
+short-lived (5 min) HMAC-signed link scoped to one item and the caller's
+visibility. The agent's machine curls files to their `local_path` (always
+under the project's `.skills/<skill>/`) and verifies `sha256` before running;
+the source never enters the model's context.
 
+- `local_path` keeps the skill name on disk. Everything for a skill lives
+  together under `.skills/<skill>/`; the provenance manifest records the skill,
+  tier, `fetched_at`, the `source` block (origin/ref/commit), and each file's
+  path, hash and local path. Save it at `.skills/<skill>/.source.json`.
 - The link base is `SKILLS_PUBLIC_URL`, else `https://<MCP_HOSTNAME>`. It must
   be reachable from the user's machine. `/files/*` is not behind SSO (the signed
   token is the auth); keep it out of the edge AuthorizationPolicy path list.
-- If the file changed since `get_skill`, the endpoint returns **409** — call
-  `get_skill` again for a fresh link and hash.
+- If the file — or the provenance manifest — changed since `get_skill`, the
+  endpoint returns **409**; call `get_skill` again for fresh links and hashes.
 - Ask the user before writing to disk or running anything. The server only
   serves bytes; it never executes them.
 - Private-skill files are not delivered yet. `get_skill_file` remains for
@@ -155,11 +161,11 @@ A release moves the image and the chart together:
 1. Bump `pyproject.toml`'s version and `helm/Chart.yaml`'s `appVersion` when
    the image changes; bump `helm/values.yaml`'s `image.tag` to match. The chart
    `version` moves independently — a values-only change bumps only that
-   (for example chart `0.7.1` with appVersion `v0.7.0`).
+   (for example chart `0.7.2` with appVersion `v0.7.1`).
 2. Build for the cluster architecture and push:
-   `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.7.0 .`
+   `docker buildx build --platform linux/amd64 --push -t ghcr.io/ai-solution-eng/skills-mcp:v0.7.1 .`
    Keep the GHCR package public (or set `imagePullSecrets`).
-3. `helm package helm` → `skills-mcp-0.7.1.tgz`; upload it to ChartMuseum.
+3. `helm package helm` → `skills-mcp-0.7.2.tgz`; upload it to ChartMuseum.
    ChartMuseum will not overwrite an existing chart version, so a new image
    needs a new chart version.
 4. Update the EzAppConfig: `spec.chartVersion` to the new chart version and,

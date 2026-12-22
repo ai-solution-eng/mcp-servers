@@ -1,10 +1,10 @@
-"""Signed, short-lived download links for skill files.
+"""Signed, short-lived download links and provenance for skill files.
 
-get_skill hands out a URL per file; the agent curls it onto the user's machine.
-A URL is a bearer token scoped to one file, signed with HMAC-SHA256. It expires
-quickly, names one file, and the endpoint re-checks that the skill is still
-visible to the token's identity and that the bytes still match the hash the
-caller was promised. Long-lived API keys never leave the server.
+get_skill hands out a URL per file (plus one for a provenance manifest). A URL
+is a bearer token scoped to one item, signed with HMAC-SHA256. It expires
+quickly, names one file or the manifest, and the endpoint re-checks that the
+skill is still visible to the token's identity and that the bytes still match
+the hash the caller was promised. Long-lived API keys never leave the server.
 """
 
 from __future__ import annotations
@@ -28,6 +28,8 @@ DOWNLOAD_TTL_S = 300
 #: than get_skill_file's inline cap (256 KiB). Still small: a skill ships
 #: scripts and templates, not a data dump.
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024
+#: Where a skill's downloaded files belong, relative to the project root.
+LOCAL_SKILLS_DIR = ".skills"
 
 _EPHEMERAL_SECRET = secrets.token_bytes(32)
 
@@ -100,17 +102,11 @@ def verify_token(token: str, *, now: float | None = None) -> dict:
     return data
 
 
-def file_downloads(skill, identity: str | None, *, now: float | None = None) -> list[dict]:
-    """Manifest entries for one skill's files.
-
-    Team skills only for now: the private tier has no file-writing path yet, so
-    there is nothing to hand out there (and no version history to pin to).
-    """
-    if not skill.files or skill.source_path == "private":
+def _file_entries(skill) -> list[dict]:
+    """The bytes we will hand out, with their local destinations. Team only
+    for now: the private tier has no file-writing path yet."""
+    if skill.source_path == "private":
         return []
-    current = int(now if now is not None else time.time())
-    expires = current + DOWNLOAD_TTL_S
-    base = public_url()
     entries: list[dict] = []
     for path in skill.files:
         try:
@@ -121,24 +117,74 @@ def file_downloads(skill, identity: str | None, *, now: float | None = None) -> 
             data = target.read_bytes()
         except (file_access.FileAccessError, OSError):
             continue
-        sha = hashlib.sha256(data).hexdigest()
-        token = make_token(
-            {
-                "tier": "team",
-                "skill": skill.name,
-                "path": path,
-                "sha256": sha,
-                "sub": identity or "",
-            },
-            expires_at=expires,
-        )
         entries.append(
             {
                 "path": path,
                 "bytes": size,
-                "sha256": sha,
-                "url": f"{base}/files/{token}",
-                "expires_at": _iso(expires),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "local_path": f"{LOCAL_SKILLS_DIR}/{skill.name}/{path}",
             }
         )
     return entries
+
+
+def _document(skill, source: dict, fetched_at: int, files: list[dict]) -> bytes:
+    doc = {
+        "tool": "skills-mcp",
+        "skill": skill.name,
+        "tier": "team",
+        "local_root": f"{LOCAL_SKILLS_DIR}/{skill.name}",
+        "fetched_at": _iso(fetched_at),
+        "source": source,
+        "files": files,
+    }
+    return (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def provenance_bytes(skill, source: dict, fetched_at: int) -> bytes:
+    """The .source.json document for the skill's CURRENT downloadable files."""
+    return _document(skill, source, fetched_at, _file_entries(skill))
+
+
+def build(
+    skill, identity: str | None, source: dict, *, now: float | None = None
+) -> tuple[list[dict], dict | None]:
+    """(downloads, provenance) for one get_skill response.
+
+    Each download carries its manifest facts, its local destination under
+    .skills/<skill>/, and a short-lived signed URL. provenance is a separate
+    signed download for .skills/<skill>/.source.json, or None when the skill
+    has no deliverable files.
+    """
+    if not skill.files or skill.source_path == "private":
+        return [], None
+    current = int(now if now is not None else time.time())
+    expires = current + DOWNLOAD_TTL_S
+    base = public_url()
+    files = _file_entries(skill)
+    if not files:
+        return [], None
+
+    manifest = _document(skill, source, current, files)
+    manifest_sha = hashlib.sha256(manifest).hexdigest()
+    sub = identity or ""
+
+    def token(claims: dict) -> str:
+        return make_token(
+            {**claims, "tier": "team", "skill": skill.name, "sub": sub}, expires_at=expires
+        )
+
+    downloads: list[dict] = []
+    for item in files:
+        url = f"{base}/files/{token({'kind': 'file', 'path': item['path'], 'sha256': item['sha256']})}"
+        downloads.append({**item, "source": source, "url": url, "expires_at": _iso(expires)})
+
+    provenance = {
+        "local_path": f"{LOCAL_SKILLS_DIR}/{skill.name}/.source.json",
+        "bytes": len(manifest),
+        "sha256": manifest_sha,
+        "source": source,
+        "url": f"{base}/files/{token({'kind': 'provenance', 'sha256': manifest_sha, 'fetched_at': current})}",
+        "expires_at": _iso(expires),
+    }
+    return downloads, provenance
