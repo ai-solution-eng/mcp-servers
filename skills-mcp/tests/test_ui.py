@@ -794,6 +794,15 @@ def test_light_palette_and_prepaint_script_exist() -> None:
     assert "localStorage.getItem('ui.theme')" in body
 
 
+def test_hpe_brand_mark_wordmark_and_theme_states() -> None:
+    body = run(ui.skill_detail(make_request("/skills/alpha", path_params={"name": "alpha"}))).body.decode()
+    assert "data-theme=auto" in body
+    assert "class=brand" in body and "brand-hpe" in body
+    assert "--hpe:#01a982" in body and "--hpe:#2ed3a8" in body
+    assert "classList.toggle('on'" in body
+    assert "applyTheme" in body
+
+
 def test_github_label_links_to_the_repo_folder(monkeypatch) -> None:
     from skills_mcp.state import Source
 

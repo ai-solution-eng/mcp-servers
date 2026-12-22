@@ -90,23 +90,40 @@ def identity_of(request) -> str | None:
 
 _CSS = """
 :root{
-  --bg:#0b0b0f; --surface:#17171c; --surface-2:#1e1e24;
-  --border:rgba(255,255,255,.10); --fg:#fafafa; --muted:#a1a1aa;
-  --primary:#69a3ff; --primary-dim:rgba(105,163,255,.14);
   --radius:.625rem; --radius-lg:14px;
   --sidebar-w:16rem; --sidebar-w-collapsed:3rem;
   --row-h:2rem;
+}
+:root, :root[data-theme=dark]{
+  --bg:#0b0b0f; --surface:#17171c; --surface-2:#1e1e24;
+  --border:rgba(255,255,255,.10); --fg:#fafafa; --muted:#a1a1aa;
+  /* HPE green: lightened for contrast on the dark ramp. */
+  --hpe:#2ed3a8; --hpe-strong:#4be3b8; --hpe-soft:rgba(46,211,168,.14);
+  --primary:#2ed3a8; --primary-dim:rgba(46,211,168,.14);
+  --on-primary:#0b0b0f;
   color-scheme:dark;
 }
-[data-theme=light]{
+@media (prefers-color-scheme: light){
+  :root[data-theme=auto]{
+    --bg:#ffffff; --surface:#fafafa; --surface-2:#f0f0f2;
+    --border:rgba(0,0,0,.12); --fg:#17171b; --muted:#5c5c68;
+    --hpe:#01a982; --hpe-strong:#007a5e; --hpe-soft:#e6f6f1;
+    --primary:#007a5e; --primary-dim:#e6f6f1;
+    --on-primary:#ffffff;
+    color-scheme:light;
+  } /* KEEP IN SYNC with :root[data-theme=light] below */
+}
+:root[data-theme=light]{
   --bg:#ffffff; --surface:#fafafa; --surface-2:#f0f0f2;
   --border:rgba(0,0,0,.12); --fg:#17171b; --muted:#5c5c68;
-  --primary:#2f6fed; --primary-dim:rgba(47,111,237,.12);
+  --hpe:#01a982; --hpe-strong:#007a5e; --hpe-soft:#e6f6f1;
+  --primary:#007a5e; --primary-dim:#e6f6f1;
+  --on-primary:#ffffff;
   color-scheme:light;
-}
+} /* KEEP IN SYNC with the auto media block above */
 .theme{display:inline-flex;border:1px solid var(--border);border-radius:999px;overflow:hidden}
 .theme button{background:none;border:0;color:var(--muted);font-size:12px;padding:4px 10px;cursor:pointer}
-.theme button[aria-pressed=true]{background:var(--surface-2);color:var(--fg)}
+.theme button.on,.theme button[aria-pressed=true]{background:var(--hpe-soft);color:var(--hpe-strong);font-weight:600}
 .md{font-size:14px;line-height:1.65;max-width:78ch}
 .md h1,.md h2,.md h3,.md h4{margin:22px 0 8px;line-height:1.35;font-weight:600;letter-spacing:-.01em}
 .md>h1:first-child,.md>h2:first-child{margin-top:0}
@@ -124,7 +141,7 @@ _CSS = """
 .md th,.md td{border:1px solid var(--border);padding:6px 10px;text-align:left}
 .md th{background:var(--surface-2)}
 .md blockquote{border-left:3px solid var(--border);margin:12px 0;padding:2px 12px;color:var(--muted)}
-.md a{color:var(--primary)}
+.md a{color:var(--hpe-strong)}
 .md hr{border:0;border-top:1px solid var(--border);margin:18px 0}
 *{box-sizing:border-box}
 html,body{height:100%}
@@ -134,6 +151,11 @@ a{color:inherit;text-decoration:none}
 .wrap{max-width:1240px;margin:0 auto;padding:24px}
 .page-head{display:flex;align-items:baseline;gap:12px;margin-bottom:14px;flex-wrap:wrap}
 .page-head h1{font-size:18px;font-weight:600;margin:0}
+.brand{display:inline-flex;align-items:center;gap:8px}
+.brand-mark{display:inline-block;width:22px;height:22px;background:var(--hpe);
+  clip-path:polygon(25% 0%,100% 0%,75% 100%,0% 100%);flex-shrink:0}
+.brand-word{font-weight:600;letter-spacing:-.01em}
+.brand-hpe{color:var(--hpe-strong);font-weight:700}
 .page-head .count{color:var(--muted);font-size:13px}
 .page-head .source{color:var(--muted);font-size:12px}
 .head-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
@@ -141,14 +163,14 @@ a{color:inherit;text-decoration:none}
   border:1px solid var(--border);background:var(--surface);color:var(--fg);font-size:12px;
   text-decoration:none;cursor:pointer;white-space:nowrap}
 .pill:hover{background:var(--surface-2);border-color:var(--muted)}
-.pill.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+.pill.primary{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
 .pill.primary:hover{filter:brightness(1.08)}
 .flash{border:1px solid var(--border);background:var(--surface-2);color:var(--fg);
   padding:8px 12px;border-radius:var(--radius);margin-bottom:12px;font-size:13px}
 .who{font-size:12px;color:var(--muted);border:1px solid var(--border);
   border-radius:999px;padding:2px 10px;white-space:nowrap}
 .who.anon{opacity:.55}
-.role{font-size:12px;color:var(--primary);border:1px solid var(--border);border-radius:999px;padding:2px 10px}
+.role{font-size:12px;color:var(--hpe-strong);border:1px solid var(--border);border-radius:999px;padding:2px 10px}
 
 /* the shell: bordered, rounded, sidebar + inset (borrowed from the fleet UI) */
 .shell{display:flex;height:calc(100vh - 132px);min-height:420px;border:1px solid var(--border);
@@ -169,7 +191,7 @@ a{color:inherit;text-decoration:none}
 .row{display:flex;align-items:center;gap:8px;height:var(--row-h);padding:0 8px;
   border-radius:calc(var(--radius) - 2px);color:var(--muted);font-size:13px;white-space:nowrap}
 .row:hover{background:var(--surface-2);color:var(--fg)}
-.row.active{background:var(--primary-dim);color:var(--primary)}
+.row.active{background:var(--primary-dim);color:var(--hpe-strong)}
 .row .name{overflow:hidden;text-overflow:ellipsis}
 .row .badge{margin-left:auto;font-size:11px;color:var(--muted);opacity:.8}
 .shell.collapsed .row .name,.shell.collapsed .row .badge{display:none}
@@ -184,7 +206,7 @@ h2{font-size:20px;margin:0 0 6px;font-weight:600}
 .actions{display:flex;gap:8px;margin-bottom:18px}
 .btn{display:inline-flex;align-items:center;height:32px;padding:0 12px;border-radius:calc(var(--radius) - 2px);
   border:1px solid var(--border);background:var(--surface);color:var(--fg);font-size:13px;cursor:pointer}
-.btn:hover{border-color:var(--primary);color:var(--primary)}
+.btn:hover{border-color:var(--primary);color:var(--hpe-strong)}
 h3.sec{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);
   margin:20px 0 8px;font-weight:600}
 ul.files{list-style:none;margin:0 0 6px;padding:0;border:1px solid var(--border);
@@ -216,7 +238,7 @@ pre.body{background:var(--bg);border:1px solid var(--border);border-radius:var(-
 .sidebar-foot{display:flex;gap:6px;padding:8px;border-top:1px solid var(--border);
   background:var(--bg);position:sticky;bottom:0}
 .sidebar-foot .icon-btn{flex:1;border:1px solid var(--border);padding:6px 8px;font-size:12px}
-.sidebar-foot .icon-btn.save{background:var(--primary);border-color:var(--primary);color:#fff}
+.sidebar-foot .icon-btn.save{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}
 .shell.collapsed .sidebar-foot{display:none}
 .sidebar-head .all{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;
   cursor:pointer;user-select:none}
@@ -226,14 +248,14 @@ pre.body{background:var(--bg);border:1px solid var(--border);border-radius:var(-
 .toggle{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 12px;
   border-radius:calc(var(--radius) - 2px);border:1px solid var(--border);
   background:var(--surface);color:var(--fg);font-size:13px;cursor:pointer}
-.toggle:hover{border-color:var(--primary);color:var(--primary)}
+.toggle:hover{border-color:var(--primary);color:var(--hpe-strong)}
 .panel{border:1px solid var(--border);border-radius:var(--radius);padding:16px;margin:0 0 18px;background:var(--surface)}
 .panel h3{margin:0 0 6px;font-size:14px}
 .panel p{margin:0 0 12px;color:var(--muted);font-size:13px}
 code.key{display:block;background:var(--bg);border:1px solid var(--primary);border-radius:8px;
-  padding:10px 12px;font:12px ui-monospace,Menlo,monospace;color:var(--primary);
+  padding:10px 12px;font:12px ui-monospace,Menlo,monospace;color:var(--hpe-strong);
   word-break:break-all;margin:10px 0 6px}
-.warn{color:var(--primary);font-size:12px}
+.warn{color:var(--hpe-strong);font-size:12px}
 """
 
 _FOLDER_ICON = (
@@ -260,12 +282,11 @@ def _page(title: str, body: str, identity: str | None, status_code: int = 200) -
         else "<span class='who anon'>anonymous</span>"
     )
     return HTMLResponse(
-        "<!doctype html><html lang=en><head><meta charset=utf-8>"
+        "<!doctype html><html lang=en data-theme=auto><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
-        "<script>(function(){var t=localStorage.getItem('ui.theme')||'auto';"
-        "var m=window.matchMedia('(prefers-color-scheme: light)');"
-        "document.documentElement.dataset.theme="
-        "(t==='auto'?(m.matches?'light':'dark'):t);})();</script>"
+        "<script>(function(){var t='auto';try{t=localStorage.getItem('ui.theme')||'auto'}catch(e){}"
+        "if(t!=='light'&&t!=='dark')t='auto';"
+        "document.documentElement.setAttribute('data-theme',t);})();</script>"
         f"<title>{html.escape(title)}</title><style>{_CSS}</style></head><body>"
         f"<div class=wrap>{body}</div></body></html>",
         status_code=status_code,
@@ -441,7 +462,10 @@ def _shell(state, identity: str | None, selected: str | None, inset: str) -> str
     )
     return (
         "<div class=page-head>"
-        f"<h1><a href='/'>skills</a></h1><span class=count>{len(listed)} skills</span>"
+        f"<h1><a class=brand href='/' title='HPE skills'>"
+        "<span class=brand-mark aria-hidden=true></span>"
+        "<span class=brand-word><span class=brand-hpe>HPE</span> skills</span></a></h1>"
+        f"<span class=count>{len(listed)} skills</span>"
         f"<span class=source>{_source_line(state)}</span>"
         f"<span class=head-right>{actions}{theme}{who}</span></div>"
         + _flash_for(identity)
@@ -493,11 +517,16 @@ def _shell(state, identity: str | None, selected: str | None, inset: str) -> str
         "if(dirty&&!confirm('You have unsaved skill changes. Leave without saving?'))e.preventDefault()}));"
         "form.addEventListener('submit',()=>{dirty=false;"
         "document.getElementById('next').value=location.pathname});}"
-        "const apply=t=>{localStorage.setItem('ui.theme',t);const m=matchMedia('(prefers-color-scheme: light)');"
-        "document.documentElement.dataset.theme=(t==='auto'?(m.matches?'light':'dark'):t);"
-        "document.querySelectorAll('[data-theme-btn]').forEach(x=>x.setAttribute('aria-pressed',String(x.dataset.themeBtn===t)))};"
-        "document.querySelectorAll('[data-theme-btn]').forEach(b=>b.onclick=()=>apply(b.dataset.themeBtn));"
-        "apply(localStorage.getItem('ui.theme')||'auto');"
+        "const THEME_KEY='ui.theme';"
+        "const applyTheme=t=>{if(t!=='light'&&t!=='dark')t='auto';"
+        "document.documentElement.setAttribute('data-theme',t);"
+        "try{localStorage.setItem(THEME_KEY,t)}catch(e){}"
+        "document.querySelectorAll('[data-theme-btn]').forEach(b=>{"
+        "const on=b.dataset.themeBtn===t;b.classList.toggle('on',on);"
+        "b.setAttribute('aria-pressed',on?'true':'false')})};"
+        "document.querySelectorAll('[data-theme-btn]').forEach(b=>b.onclick=()=>applyTheme(b.dataset.themeBtn));"
+        "let saved='auto';try{saved=localStorage.getItem(THEME_KEY)||'auto'}catch(e){}"
+        "applyTheme(saved);"
         "const sf=document.getElementById('syncform');"
         "if(sf){sf.addEventListener('submit',()=>{document.getElementById('syncnext').value=location.pathname});}"
         "</script>"
@@ -1297,7 +1326,7 @@ def _how_to_connect(state, identity: str | None, host: str) -> str:
     base = f"https://{host}" if host else "https://skills-mcp.<domain>"
     step = "display:flex;gap:14px;padding:12px 0;border-top:1px solid var(--border);align-items:flex-start"
     num = (
-        "flex:0 0 24px;height:24px;border-radius:50%;background:var(--primary);color:#fff;"
+        "flex:0 0 24px;height:24px;border-radius:50%;background:var(--primary);color:var(--on-primary);"
         "display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:600"
     )
     code = (
