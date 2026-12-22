@@ -73,6 +73,9 @@ spec:
             - name: MCP_HOSTNAME
               value: {{ .Values.ezua.virtualService.endpoint | quote }}
             {{- end }}
+            # In-cluster MCP URL shown on the how-to-connect page for gateway setup.
+            - name: MCP_INTERNAL_URL
+              value: {{ printf "http://%s-service.%s.svc.cluster.local:%v/mcp" .Values.deployment.name .Release.Namespace .Values.service.port | quote }}
             {{- if or $transportActive .Values.extraAllowedHosts }}
             {{- $svcHost := printf "%s-service.%s.svc.cluster.local:*" .Values.deployment.name .Release.Namespace }}
             # In-cluster callers (svc DNS). The gateway relay hop arrives with

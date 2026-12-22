@@ -728,10 +728,15 @@ def test_sync_failure_keeps_serving_and_says_so(tmp_path, monkeypatch) -> None:
 
 def test_how_to_connect_page_renders_the_steps(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv(
+        "MCP_INTERNAL_URL",
+        "http://skills-mcp-service.skills-mcp.svc.cluster.local:9101/mcp",
+    )
     headers = _trusted(monkeypatch)
     body = run(ui.how_to_connect(make_request("/how-to-connect", headers=headers))).body.decode()
     assert "How to connect" in body
     assert "Mint a key" in body and "gateway" in body.lower()
+    assert "http://skills-mcp-service.skills-mcp.svc.cluster.local:9101/mcp" in body
     assert "/mcp" in body
     assert "either or both" in body            # (a) gateway or (b) direct
     assert "Verify" not in body                # the curl step was removed

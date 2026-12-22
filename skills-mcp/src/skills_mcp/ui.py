@@ -1324,6 +1324,10 @@ async def me_sync(request):
 
 def _how_to_connect(state, identity: str | None, host: str) -> str:
     base = f"https://{host}" if host else "https://skills-mcp.<domain>"
+    internal_url = (
+        os.getenv("MCP_INTERNAL_URL", "").strip()
+        or "http://skills-mcp-service.<namespace>.svc.cluster.local:9101/mcp"
+    )
     step = "display:flex;gap:14px;padding:12px 0;border-top:1px solid var(--border);align-items:flex-start"
     num = (
         "flex:0 0 24px;height:24px;border-radius:50%;background:var(--primary);color:var(--on-primary);"
@@ -1346,6 +1350,7 @@ def _how_to_connect(state, identity: str | None, host: str) -> str:
         "<b>Use it — either or both</b>"
         f"<p class=desc style='margin:10px 0 4px'><b>(a) Through the PCAI gateway</b> — "
         "the governed path, recommended for agents.</p>"
+        f"<span class=desc>Server URL <code style='{code}'>{html.escape(internal_url)}</code></span><br>"
         "<span class=desc>Gateway console → Keys → your key → creds → <code style='"
         f"{code}'>skills-mcp</code> → header <code style='{code}'>Authorization</code>, "
         f"value <code style='{code}'>Bearer sk_live_…</code> → Save.</span>"
