@@ -1,5 +1,6 @@
 # skills-mcp: serves the team's markdown skills over MCP 2.0.
-# Three tools only: list_skills / get_skill / get_skill_file.
+# Tools: list_skills / get_skill / get_skill_file (read) +
+# create_private_skill / update_private_skill (private-skill writes).
 
 deployment:
   name: skills-mcp
@@ -13,7 +14,7 @@ deployment:
 
 image:
   repository: ghcr.io/ai-solution-eng/skills-mcp
-  tag: v0.5.5
+  tag: v0.6.1
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []   # only if the GHCR package stays PRIVATE

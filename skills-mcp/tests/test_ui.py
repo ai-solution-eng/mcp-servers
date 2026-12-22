@@ -416,9 +416,10 @@ def test_edit_and_delete_a_private_skill(tmp_path, monkeypatch) -> None:
     private.save("alice", "note", "first", "body one", forbidden={"alpha", "beta"})
     private.invalidate("alice")
 
+    version = private.read("alice", "note")["version"]
     updated = form_request(
         "/me/private/note",
-        [("description", "second"), ("body", "body two")],
+        [("description", "second"), ("body", "body two"), ("version", version)],
         headers,
         path_params={"name": "note"},
     )
@@ -429,6 +430,58 @@ def test_edit_and_delete_a_private_skill(tmp_path, monkeypatch) -> None:
                           path_params={"name": "note"}, method="POST")
     assert run(ui.private_delete(delete)).status_code == 303
     assert "note" not in visibility.visible_names("alice")
+
+
+def test_private_edit_form_carries_the_version(tmp_path, monkeypatch) -> None:
+    from skills_mcp import private
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "note", "first", "body one")
+
+    response = run(ui.private_edit(
+        make_request("/me/private/note/edit", headers=headers, path_params={"name": "note"})
+    ))
+    assert response.status_code == 200
+    assert "name=version value='v1'" in response.body.decode()
+
+
+def test_a_stale_edit_is_refused_then_retried_on_top(tmp_path, monkeypatch) -> None:
+    """The version the editor opened with is what it sends back. If someone
+    saved in between, the draft is not applied until the human sees the
+    conflict and saves again (which appends v3, keeping v2)."""
+    from skills_mcp import private
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "note", "first", "body one")
+    private.update("alice", "note", "second", "body two", expected_version="v1")
+
+    stale = form_request(
+        "/me/private/note",
+        [("description", "my draft"), ("body", "my body"), ("version", "v1")],
+        headers,
+        path_params={"name": "note"},
+    )
+    response = run(ui.private_update(stale))
+    assert response.status_code == 200
+    body = response.body.decode()
+    assert "changed since you opened the editor" in body
+    assert "name=version value='v2'" in body
+    assert private.read("alice", "note")["description"] == "second"  # draft not applied
+
+    retry = form_request(
+        "/me/private/note",
+        [("description", "my draft"), ("body", "my body"), ("version", "v2")],
+        headers,
+        path_params={"name": "note"},
+    )
+    assert run(ui.private_update(retry)).status_code == 303
+    current = private.read("alice", "note")
+    assert current["description"] == "my draft"
+    assert current["version"] == "v3"
 
 
 # ------------------------------------------------------------------ header / sync

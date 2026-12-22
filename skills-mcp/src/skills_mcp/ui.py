@@ -862,10 +862,12 @@ async def save_skills(request):
     return RedirectResponse(next_path, status_code=303)
 
 
-def _editor(state, identity, *, name, description, body, is_new, error="", confirm=False):
+def _editor(state, identity, *, name, description, body, is_new, error="", confirm=False,
+            version=""):
     note = (
-        "<p class=desc>A private skill is visible only to you. The name must be unique — "
-        "it cannot reuse a global skill's name.</p>"
+        "<p class=desc>A private skill is visible only to you. Names are unique within your "
+        "private skills; a private skill may share a name with a team skill — both are listed "
+        "and you pick by id.</p>"
     )
     error_html = f"<div class=banner style='border-color:#c0392b'>{html.escape(error)}</div>" if error else ""
     name_field = (
@@ -876,11 +878,12 @@ def _editor(state, identity, *, name, description, body, is_new, error="", confi
     )
     action = "/me/private" if is_new else f"/me/private/{html.escape(name)}"
     confirm_field = "<input type=hidden name=confirm value=1>" if confirm else ""
+    version_field = f"<input type=hidden name=version value='{html.escape(version)}'>" if version else ""
     body_html = (
         f"<h2>{'New private skill' if is_new else 'Edit ' + html.escape(name)}</h2>"
         f"{error_html}{note}"
         f"<form method=post action='{action}' class=panel autocomplete=off>"
-        f"{confirm_field}"
+        f"{confirm_field}{version_field}"
         "<p><b>Name</b><br>"
         f"{name_field}</p>"
         "<p><b>Description</b> — one line: when should an agent use this?<br>"
@@ -916,7 +919,7 @@ async def private_edit(request):
                      f"<h2>No private skill {html.escape(name)!r}</h2><a class=btn href='/me'>back</a>"),
                      identity, status_code=404)
     return _editor(state, identity, name=current["name"], description=current["description"],
-                   body=current["body"], is_new=False)
+                   body=current["body"], is_new=False, version=current["version"])
 
 
 async def private_create(request):
@@ -938,33 +941,84 @@ async def _private_write(request, *, name_from_form: bool):
     name = str(form.get("name") or "").strip() if name_from_form else request.path_params.get("name", "")
     description = str(form.get("description") or "")
     body = str(form.get("body") or "")
-    # Duplicate names are allowed ACROSS tiers (a private copy sits next to the
-    # team's). Within your own tier the name IS the folder, so a create with an
-    # existing name would silently replace that skill — ask first.
+    version = str(form.get("version") or "")
+    confirm = bool(str(form.get("confirm") or ""))
+
+    def render(error: str = "", *, current_version: str = version, confirm_again: bool = False):
+        return _editor(
+            state,
+            identity,
+            name=name,
+            description=description,
+            body=body,
+            is_new=name_from_form,
+            error=error,
+            confirm=confirm_again,
+            version=current_version,
+        )
+
     if name_from_form:
         wanted = (name or "").strip().lower()
-        if private_mod.read(identity, wanted) is not None and not str(form.get("confirm") or ""):
-            return _editor(
-                state,
-                identity,
-                name=wanted,
-                description=description,
-                body=body,
-                is_new=True,
-                error=(
-                    f"You already have a private skill called {wanted!r}. "
-                    "Saving again will REPLACE it — change the name to create a new "
-                    "one, or press Save to overwrite."
-                ),
-                confirm=True,
+        existing = private_mod.read(identity, wanted) if wanted else None
+        if existing is not None and not confirm:
+            return render(
+                f"You already have a private skill called {wanted!r}. "
+                "Saving again will add a new version on top of it — change the name "
+                "to create a separate skill, or press Save to update the existing one.",
+                current_version=existing["version"],
+                confirm_again=True,
             )
-    try:
-        saved = private_mod.save(identity, name, description, body, forbidden=set())
-    except private_mod.PrivateError as exc:
-        return _editor(state, identity, name=name, description=description, body=body,
-                       is_new=name_from_form, error=str(exc))
+        try:
+            if existing is not None:
+                result = private_mod.update(
+                    identity, name, description, body,
+                    expected_version=version or existing["version"], forbidden=set(),
+                )
+            else:
+                result = private_mod.create(identity, name, description, body, forbidden=set())
+        except private_mod.VersionConflict as exc:
+            return render(
+                f"This skill changed while you were editing it (now {exc.existing['version']}). "
+                "Saving again will add a new version on top of the latest one.",
+                current_version=exc.existing["version"],
+                confirm_again=True,
+            )
+        except private_mod.NameExists as exc:
+            # The name appeared between our read and the write: ask, then retry as an update.
+            return render(
+                f"You already have a private skill called {name!r}. "
+                "Pick another name to create a separate skill, or press Save again to update it.",
+                current_version=exc.existing["version"],
+                confirm_again=True,
+            )
+        except private_mod.PrivateError as exc:
+            return render(str(exc))
+    else:
+        existing = private_mod.read(identity, name)
+        if existing is None:
+            return _page("not found", _shell(state, identity, None,
+                         f"<h2>No private skill {html.escape(name)!r}</h2><a class=btn href='/me'>back</a>"),
+                         identity, status_code=404)
+        try:
+            result = private_mod.update(
+                identity, name, description, body,
+                expected_version=version, forbidden=set(),
+            )
+        except private_mod.VersionConflict as exc:
+            return render(
+                f"This skill changed since you opened the editor (now {exc.existing['version']}). "
+                "Saving again will add a new version on top of the latest one.",
+                current_version=exc.existing["version"],
+            )
+        except private_mod.SkillMissing:
+            return _page("not found", _shell(state, identity, None,
+                         f"<h2>No private skill {html.escape(name)!r}</h2><a class=btn href='/me'>back</a>"),
+                         identity, status_code=404)
+        except private_mod.PrivateError as exc:
+            return render(str(exc))
+
     return RedirectResponse(
-        f"/skills/private:{identity}:{saved}", status_code=303
+        f"/skills/private:{identity}:{result['name']}", status_code=303
     )
 
 
@@ -1052,10 +1106,13 @@ def _how_to_connect(state, identity: str | None, host: str) -> str:
         f"header <code style='{code}'>Authorization: Bearer sk_live_…</code></span>"
         "</div></div>"
         f"<div style='{step}'><div style='{num}'>4</div><div>"
-        "<b>What you get</b><br><span class=desc>Three tools — "
+        "<b>What you get</b><br><span class=desc>Five tools — "
         f"<code style='{code}'>list_skills</code>, <code style='{code}'>get_skill</code>, "
-        f"<code style='{code}'>get_skill_file</code> — filtered to your own view: the skills you "
-        "enabled, plus your private ones.</span></div></div>"
+        f"<code style='{code}'>get_skill_file</code> to read, and "
+        f"<code style='{code}'>create_private_skill</code>, "
+        f"<code style='{code}'>update_private_skill</code> for your own private skills. "
+        "Everything is filtered to your own view: the skills you enabled, plus your private "
+        "ones.</span></div></div>"
         "</div>"
         "<p><a class=btn href='/'>back to skills</a></p>"
     )
