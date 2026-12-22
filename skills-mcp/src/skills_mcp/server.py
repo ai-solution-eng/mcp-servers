@@ -56,7 +56,6 @@ import re
 import sys
 import traceback
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path, PurePosixPath
 
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
@@ -67,7 +66,7 @@ from mcp.types import ToolAnnotations
 # Do not edit it.
 import mcp_auth
 
-from . import catalog as catalog_mod
+from . import file_access
 from . import refresh as refresh_mod
 from . import auth as auth_mod
 from . import prefs as prefs_mod
@@ -119,8 +118,10 @@ AUTH_ENV_NAMES = (mcp_auth.UNIVERSAL_API_KEYS_ENV, API_KEYS_ENV)
 # never in values. Unset = every caller is anonymous, exactly as before.
 
 # Hard ceiling on any single file served by get_skill_file. The response is the
-# agent's context window; a skill may ship a script, not a data dump.
-MAX_FILE_BYTES = 256 * 1024
+# agent's context window; a skill may ship a script, not a data dump. The value
+# lives in file_access (shared with the browser viewer); this alias is kept for
+# callers/tests that import it from the server module.
+MAX_FILE_BYTES = file_access.MAX_INLINE_BYTES
 
 mcp = MCPServer(SERVER_NAME, instructions=SERVER_INSTRUCTIONS)
 
@@ -411,31 +412,23 @@ async def get_skill_file(name: str, path: str, tier: str | None = None) -> str:
         skill = found[0]
 
         try:
-            relative = _safe_relative_path(path)
-        except ValueError as exc:
+            relative = file_access.safe_relative_path(path)
+        except file_access.FileAccessError as exc:
             return _error(str(exc), name=skill.name)
 
-        base = skill.directory.resolve()
-        target = (skill.directory / Path(*relative.parts)).resolve()
-
-        # Symlink and traversal escape guard: the resolved file must live under
-        # the skill directory, whatever the requested path looked like.
-        if target != base and base not in target.parents:
-            return _error("refused: path escapes the skill directory", name=skill.name)
-
-        if target.is_dir():
-            return _error("path is a directory, not a file", name=skill.name, files=list(skill.files))
-        if not target.is_file():
-            return _error(
-                "file not found in this skill",
-                name=skill.name,
-                path=relative.as_posix(),
-                files=list(skill.files),
-            )
-        if catalog_mod.is_ignored_file(target.name) or any(
-            part in catalog_mod.IGNORED_DIRS for part in relative.parts
-        ):
-            return _error("refused: backup/bytecode files are never served", name=skill.name)
+        try:
+            target = file_access.resolve_skill_file(skill, relative)
+        except file_access.FileAccessError as exc:
+            if exc.code == "directory":
+                return _error(str(exc), name=skill.name, files=list(skill.files))
+            if exc.code == "missing":
+                return _error(
+                    str(exc),
+                    name=skill.name,
+                    path=relative.as_posix(),
+                    files=list(skill.files),
+                )
+            return _error(str(exc), name=skill.name)
 
         size = target.stat().st_size
         if size > MAX_FILE_BYTES:
@@ -645,23 +638,6 @@ def _related(skill: Skill, catalog: Catalog, allowed: set[str] | None = None) ->
         if name in catalog.skills and name != skill.name and (allowed is None or name in allowed)
     }
     return sorted(names)
-
-
-def _safe_relative_path(raw: str) -> PurePosixPath:
-    """Validate a caller-supplied path. Raises ValueError with a readable reason."""
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("path must be a non-empty path relative to the skill directory")
-    normalized = raw.strip().replace("\\\\", "/")
-    if normalized.startswith("/") or (len(normalized) > 1 and normalized[1] == ":"):
-        raise ValueError(
-            "path must be relative to the skill directory (absolute paths are refused)"
-        )
-    parts = [part for part in normalized.split("/") if part not in ("", ".")]
-    if not parts:
-        raise ValueError("path must name a file inside the skill directory")
-    if any(part == ".." for part in parts):
-        raise ValueError("path must not contain '..' (directory traversal is refused)")
-    return PurePosixPath(*parts)
 
 
 # ---------------------------------------------------------------------------

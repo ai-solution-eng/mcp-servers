@@ -136,6 +136,98 @@ def test_raw_unknown_is_404() -> None:
     assert response.status_code == 404
 
 
+# ------------------------------------------------------------------ file viewer
+
+
+def test_detail_file_rows_are_links() -> None:
+    body = run(ui.skill_detail(make_request("/skills/alpha", path_params={"name": "alpha"}))).body.decode()
+    assert "href='/skills/alpha/file/run.py'" in body
+
+
+def test_viewer_shows_a_text_file_escaped() -> None:
+    response = run(ui.skill_file(make_request(
+        "/skills/alpha/file/run.py",
+        path_params={"name": "alpha", "path": "run.py"},
+    )))
+    assert response.status_code == 200
+    body = response.body.decode()
+    assert "run.py" in body
+    assert "<pre class=body>print(1)</pre>" in body
+    assert "href='/skills/alpha/file/run.py?raw=1'" in body
+
+
+def test_viewer_raw_serves_text() -> None:
+    response = run(ui.skill_file(make_request(
+        "/skills/alpha/file/run.py", query="raw=1",
+        path_params={"name": "alpha", "path": "run.py"},
+    )))
+    assert response.status_code == 200
+    assert response.media_type == "text/plain"
+    assert response.body.decode() == "print(1)"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_viewer_renders_markdown_with_raw_html_disabled(tmp_path) -> None:
+    write_skill(tmp_path, "alpha", files={
+        "reference.md": "# Reference\n\nHello **world**.\n\n<script>alert(1)</script>\n",
+    })
+    server.set_state(server.load_state(tmp_path, server.Source(origin="test")))
+    body = run(ui.skill_file(make_request(
+        "/skills/alpha/file/reference.md",
+        path_params={"name": "alpha", "path": "reference.md"},
+    ))).body.decode()
+    assert "<h1>Reference</h1>" in body
+    assert "<strong>world</strong>" in body
+    assert "<script>alert(1)</script>" not in body
+
+
+def test_viewer_shows_an_image_via_the_raw_route(tmp_path) -> None:
+    svg = "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script><rect width='10' height='10'/></svg>"
+    write_skill(tmp_path, "alpha", files={"assets/logo.svg": svg})
+    server.set_state(server.load_state(tmp_path, server.Source(origin="test")))
+    params = {"name": "alpha", "path": "assets/logo.svg"}
+    page = run(ui.skill_file(make_request("/skills/alpha/file/assets/logo.svg", path_params=params))).body.decode()
+    assert "<img class=fileimg src='/skills/alpha/file/assets/logo.svg?raw=1'" in page
+    raw = run(ui.skill_file(make_request(
+        "/skills/alpha/file/assets/logo.svg", query="raw=1", path_params=params,
+    )))
+    assert raw.status_code == 200
+    assert raw.media_type == "image/svg+xml"
+    assert raw.headers["Content-Security-Policy"].startswith("default-src 'none'")
+    assert raw.body.decode() == svg
+
+
+def test_viewer_refuses_missing_and_escaping_files() -> None:
+    missing = run(ui.skill_file(make_request(
+        "/skills/alpha/file/nope.txt", path_params={"name": "alpha", "path": "nope.txt"},
+    )))
+    assert missing.status_code == 404
+    assert "File not available" in missing.body.decode()
+
+    escape = run(ui.skill_file(make_request(
+        "/skills/alpha/file/../outside.txt",
+        path_params={"name": "alpha", "path": "../outside.txt"},
+    )))
+    assert escape.status_code == 404
+
+
+def test_viewer_handles_a_binary_file(tmp_path) -> None:
+    target = tmp_path / "skills" / "alpha" / "blob.bin"
+    target.write_bytes(b"\x00\xff\x10")
+    server.set_state(server.load_state(tmp_path, server.Source(origin="test")))
+    params = {"name": "alpha", "path": "blob.bin"}
+    body = run(ui.skill_file(make_request(
+        "/skills/alpha/file/blob.bin", path_params=params,
+    ))).body.decode()
+    assert "binary file" in body
+    raw = run(ui.skill_file(make_request(
+        "/skills/alpha/file/blob.bin", query="raw=1", path_params=params,
+    )))
+    assert raw.status_code == 200
+    assert raw.headers["content-type"] == "application/octet-stream"
+    assert raw.headers["content-disposition"].startswith("attachment;")
+
+
 # ------------------------------------------------------------------ identity
 
 
@@ -189,6 +281,7 @@ def test_routes_present_by_default() -> None:
         "/me/token",
         "/me/keys/{key_id}/revoke",
         "/skills/{name}",
+        "/skills/{name}/file/{path:path}",
         "/skills/{name}/toggle",
         "/skills/{name}/raw",
     ]

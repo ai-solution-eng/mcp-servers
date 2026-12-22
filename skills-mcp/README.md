@@ -72,6 +72,9 @@ available in the UI.
 | Route | What |
 | --- | --- |
 | `GET /` | catalogue, sidebar, reader |
+| `GET /skills/{name}` | skill page; files are clickable |
+| `GET /skills/{name}/file/{path}` | read-only file viewer: markdown rendered, images previewed, text/code shown escaped, binaries download; `?raw=1` serves the bytes |
+| `GET /skills/{name}/raw` | raw `SKILL.md` body |
 | `GET /me` | your identity, token panel, disabled list, private skills |
 | `POST /me/token` · `POST /me/token/rotate` | mint / rotate your token (shown once) |
 | `POST /skills/{name}/toggle` | disable/enable for yourself |

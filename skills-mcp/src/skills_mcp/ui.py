@@ -8,6 +8,7 @@ no new dependency — the same approach mm-rag and the logsearch console take.
   GET /                     shell + skill tree + first skill
   GET /skills/{name}        same shell, that skill selected
   GET /skills/{name}/raw    text/markdown, for copy/paste
+  GET /skills/{name}/file/{path}   read-only file viewer; ?raw=1 serves the bytes
 
 Identity is read from the SSO proxy headers for DISPLAY only (never for
 authorization). Read-only: nothing here writes, mints, or filters. Filtering
@@ -25,12 +26,15 @@ import html
 import os
 import re
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
+from urllib.parse import quote
 
 from markdown_it import MarkdownIt
-from starlette.responses import HTMLResponse, PlainTextResponse
+from starlette.responses import HTMLResponse, PlainTextResponse, Response
 from starlette.routing import Route
 
 from . import auth as auth_mod
+from . import file_access
 from . import prefs as prefs_mod
 from . import private as private_mod
 from . import refresh as refresh_mod
@@ -188,6 +192,13 @@ ul.files{list-style:none;margin:0 0 6px;padding:0;border:1px solid var(--border)
 ul.files li{padding:7px 12px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
   color:var(--muted);border-top:1px solid var(--border)}
 ul.files li:first-child{border-top:0}
+ul.files li a{display:block;margin:-7px -12px;padding:7px 12px;color:inherit;text-decoration:none}
+ul.files li a:hover{background:var(--surface-2);color:var(--fg)}
+.filemeta{color:var(--muted);font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0 0 14px}
+.fileimg{max-width:100%;height:auto;border:1px solid var(--border);border-radius:var(--radius);
+  background:#fff;padding:10px}
+.binary{border:1px dashed var(--border);border-radius:var(--radius);padding:16px;
+  color:var(--muted);font-size:13px}
 pre.body{background:var(--bg);border:1px solid var(--border);border-radius:var(--radius);
   padding:16px;overflow:auto;white-space:pre-wrap;word-wrap:break-word;
   font:12.5px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;color:#d4d4d8;margin:0}
@@ -519,6 +530,51 @@ def _view_toggle(name: str, raw: bool) -> str:
     return f"<a class=btn href='/skills/{html.escape(name)}?raw=1'>raw</a>"
 
 
+def _skill_href(skill, identity: str | None) -> str:
+    """The canonical UI URL: the pretty name, or the id when names collide."""
+    key = (
+        visibility_mod.skill_id(skill, identity)
+        if visibility_mod.is_duplicated(skill.name, identity)
+        else skill.name
+    )
+    return "/skills/" + quote(key, safe=":")
+
+
+def _file_href(skill, identity: str | None, path: str, *, raw: bool = False) -> str:
+    href = f"{_skill_href(skill, identity)}/file/{quote(path, safe='/')}"
+    return href + ("?raw=1" if raw else "")
+
+
+_IMAGE_MEDIA = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+_MARKDOWN_SUFFIXES = {".md", ".markdown"}
+
+
+def _preview_kind(path: str, data: bytes) -> tuple[str, str, str]:
+    """(kind, media type, text) for a file. kind: markdown | image | text | binary.
+
+    Bytes that decode as UTF-8 are text; known image suffixes are images; a
+    markdown file is rendered with raw HTML disabled. Everything else is shown
+    as escaped source. Unknown binaries get a download, never a broken page.
+    """
+    suffix = PurePosixPath(path).suffix.lower()
+    if suffix in _IMAGE_MEDIA:
+        return "image", _IMAGE_MEDIA[suffix], ""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "binary", "application/octet-stream", ""
+    if suffix in _MARKDOWN_SUFFIXES:
+        return "markdown", "text/markdown", text
+    return "text", "text/plain", text
+
+
 async def skill_detail(request):
     name = request.path_params.get("name", "")
     state = state_mod.current_state()
@@ -555,7 +611,11 @@ async def skill_detail(request):
 
     files = ""
     if skill.files:
-        items = "".join(f"<li>{html.escape(path)}</li>" for path in skill.files)
+        items = "".join(
+            f"<li><a href='{html.escape(_file_href(skill, identity, path))}' "
+            f"title='view file'>{html.escape(path)}</a></li>"
+            for path in skill.files
+        )
         files = f"<h3 class=sec>Files</h3><ul class=files>{items}</ul>"
 
     raw = bool(request.query_params.get("raw"))
@@ -609,6 +669,106 @@ async def skill_raw(request):
     if skill is None:
         return PlainTextResponse("unknown skill: " + name, status_code=404)
     return PlainTextResponse(skill.body, media_type="text/markdown; charset=utf-8")
+
+
+async def skill_file(request):
+    """Read-only viewer for one file inside a skill. ?raw=1 serves the bytes."""
+    name = request.path_params.get("name", "")
+    path = request.path_params.get("path", "")
+    raw = bool(request.query_params.get("raw"))
+    state = state_mod.current_state()
+    identity = identity_of(request)
+    verdict, found = visibility_mod.resolve(name, identity)
+    if verdict == "ambiguous":
+        if raw:
+            return PlainTextResponse("ambiguous skill", status_code=404)
+        rows = "".join(
+            "<div class=panel>"
+            f"<h3><a href='{html.escape(_file_href(candidate, identity, path))}'>"
+            f"{html.escape(candidate.name)}</a> "
+            f"<span class=badge>{'private' if candidate.source_path == 'private' else 'team'}</span></h3>"
+            f"<p>{html.escape(candidate.description)}</p></div>"
+            for candidate in found
+        )
+        inset = (
+            f"<h2>{html.escape(name)}</h2>"
+            "<p class=desc>Two skills share this name — pick the one you meant.</p>"
+            f"{rows}"
+        )
+        return _page(name, _shell(state, identity, None, inset), identity)
+
+    skill = found[0] if found else None
+    if skill is None and identity:
+        # Hidden for its owner, but still theirs to look at.
+        _verdict_hidden, hidden_found = visibility_mod.resolve(name, identity, include_hidden=True)
+        skill = hidden_found[0] if hidden_found else None
+    if skill is None:
+        if raw:
+            return PlainTextResponse(f"unknown skill: {name}", status_code=404)
+        inset = (
+            f"<h2>Unknown skill</h2><p class=desc>{html.escape(name)} is not in the catalogue.</p>"
+            "<a class=btn href='/'>back to skills</a>"
+        )
+        return _page("not found", _shell(state, identity, None, inset), identity, status_code=404)
+
+    try:
+        relative, data = file_access.read_skill_file(skill, path)
+    except file_access.FileAccessError as exc:
+        if raw:
+            return PlainTextResponse(str(exc), status_code=404)
+        skill_href = _skill_href(skill, identity)
+        inset = (
+            f"<div class=crumb><a href='/'>all skills</a><span class=sep></span>"
+            f"<a href='{html.escape(skill_href)}'>{html.escape(skill.name)}</a></div>"
+            f"<h2>File not available</h2><p class=desc>{html.escape(str(exc))}</p>"
+            f"<a class=btn href='{html.escape(skill_href)}'>back to {html.escape(skill.name)}</a>"
+        )
+        return _page("file not available", _shell(state, identity, None, inset), identity, status_code=404)
+
+    relative_path = relative.as_posix()
+    kind, media_type, text = _preview_kind(relative_path, data)
+    if raw:
+        if kind == "image":
+            response = Response(data, media_type=media_type)
+        elif kind == "binary":
+            response = Response(data, media_type="application/octet-stream")
+            safe_name = relative.name.replace('"', "_").replace("\r", "_").replace("\n", "_")
+            response.headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+        else:
+            response = PlainTextResponse(text)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+        )
+        return response
+
+    raw_href = _file_href(skill, identity, relative_path, raw=True)
+    skill_href = _skill_href(skill, identity)
+    if kind == "markdown":
+        content_html = f"<div class='md'>{render_markdown(text)}</div>"
+    elif kind == "image":
+        content_html = (
+            f"<img class=fileimg src='{html.escape(raw_href)}' alt='{html.escape(relative.name)}'>"
+        )
+    elif kind == "text":
+        content_html = f"<pre class=body>{html.escape(text)}</pre>"
+    else:
+        content_html = (
+            "<div class=binary>This is a binary file — it can't be previewed here. "
+            f"<a href='{html.escape(raw_href)}'>download it</a> instead.</div>"
+        )
+    raw_label = "open image" if kind == "image" else ("download" if kind == "binary" else "raw")
+    inset = (
+        f"<div class=crumb><a href='/'>all skills</a><span class=sep></span>"
+        f"<a href='{html.escape(skill_href)}'>{html.escape(skill.name)}</a>"
+        f"<span class=sep></span>{html.escape(relative_path)}</div>"
+        f"<h2>{html.escape(relative_path)}</h2>"
+        f"<p class=filemeta>{html.escape(skill.name)} · {len(data)} bytes</p>"
+        f"<div class=actions><a class=btn href='{html.escape(skill_href)}'>back to skill</a>"
+        f"<a class=btn href='{html.escape(raw_href)}'>{raw_label}</a></div>"
+        f"{content_html}"
+    )
+    return _page(relative.name, _shell(state, identity, None, inset), identity)
 
 
 async def skill_toggle(request):
@@ -1147,6 +1307,7 @@ def build_ui_routes() -> list:
         Route("/me/token", me_token, methods=["POST"]),
         Route("/me/keys/{key_id}/revoke", me_revoke, methods=["POST"]),
         Route("/skills/{name}", skill_detail),
+        Route("/skills/{name}/file/{path:path}", skill_file),
         Route("/skills/{name}/toggle", skill_toggle, methods=["POST"]),
         Route("/skills/{name}/raw", skill_raw),
     ]
