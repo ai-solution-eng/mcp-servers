@@ -8,15 +8,17 @@ need an RWX class (and the state files become shared, so revisit the locks).
 */}}
 {{- $claimName := printf "%s-data" .Values.deployment.name }}
 {{- $existing := lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claimName }}
-{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) (not $existing) }}
+{{- $adopt := and .Release.IsInstall $existing }}
+{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) (not $adopt) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ $claimName }}
   namespace: {{ .Release.Namespace }}
   annotations:
-    # Data must outlive the app: an uninstall leaves this claim behind, and a
-    # reinstall re-uses it (the lookup above skips creating a duplicate).
+    # Data must outlive the app. Uninstall skips deleting this claim; a reinstall
+    # sees it via lookup and does not render a duplicate (the $adopt guard
+    # above). Upgrades DO render it so Helm applies this keep annotation itself.
     helm.sh/resource-policy: keep
   labels:
     app: {{ .Values.deployment.appName }}
