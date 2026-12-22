@@ -12,7 +12,7 @@ __pycache__/
 # build output
 *.tgz
 # ...except the packaged chart: it is the release artifact other sites import
-!skills-mcp-0.5.6.tgz
+!skills-mcp-0.7.6.tgz
 dist/
 build/
 
@@ -25,6 +25,9 @@ build/
 helm/local/*
 !helm/local/README.md
 !helm/local/values.example.yaml
+
+# downloaded skill artifacts (local consumer / test project)
+/.skills/
 
 # OS/editor
 .DS_Store

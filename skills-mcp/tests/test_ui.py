@@ -136,6 +136,98 @@ def test_raw_unknown_is_404() -> None:
     assert response.status_code == 404
 
 
+# ------------------------------------------------------------------ file viewer
+
+
+def test_detail_file_rows_are_links() -> None:
+    body = run(ui.skill_detail(make_request("/skills/alpha", path_params={"name": "alpha"}))).body.decode()
+    assert "href='/skills/alpha/file/run.py'" in body
+
+
+def test_viewer_shows_a_text_file_escaped() -> None:
+    response = run(ui.skill_file(make_request(
+        "/skills/alpha/file/run.py",
+        path_params={"name": "alpha", "path": "run.py"},
+    )))
+    assert response.status_code == 200
+    body = response.body.decode()
+    assert "run.py" in body
+    assert "<pre class=body>print(1)</pre>" in body
+    assert "href='/skills/alpha/file/run.py?raw=1'" in body
+
+
+def test_viewer_raw_serves_text() -> None:
+    response = run(ui.skill_file(make_request(
+        "/skills/alpha/file/run.py", query="raw=1",
+        path_params={"name": "alpha", "path": "run.py"},
+    )))
+    assert response.status_code == 200
+    assert response.media_type == "text/plain"
+    assert response.body.decode() == "print(1)"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_viewer_renders_markdown_with_raw_html_disabled(tmp_path) -> None:
+    write_skill(tmp_path, "alpha", files={
+        "reference.md": "# Reference\n\nHello **world**.\n\n<script>alert(1)</script>\n",
+    })
+    server.set_state(server.load_state(tmp_path, server.Source(origin="test")))
+    body = run(ui.skill_file(make_request(
+        "/skills/alpha/file/reference.md",
+        path_params={"name": "alpha", "path": "reference.md"},
+    ))).body.decode()
+    assert "<h1>Reference</h1>" in body
+    assert "<strong>world</strong>" in body
+    assert "<script>alert(1)</script>" not in body
+
+
+def test_viewer_shows_an_image_via_the_raw_route(tmp_path) -> None:
+    svg = "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script><rect width='10' height='10'/></svg>"
+    write_skill(tmp_path, "alpha", files={"assets/logo.svg": svg})
+    server.set_state(server.load_state(tmp_path, server.Source(origin="test")))
+    params = {"name": "alpha", "path": "assets/logo.svg"}
+    page = run(ui.skill_file(make_request("/skills/alpha/file/assets/logo.svg", path_params=params))).body.decode()
+    assert "<img class=fileimg src='/skills/alpha/file/assets/logo.svg?raw=1'" in page
+    raw = run(ui.skill_file(make_request(
+        "/skills/alpha/file/assets/logo.svg", query="raw=1", path_params=params,
+    )))
+    assert raw.status_code == 200
+    assert raw.media_type == "image/svg+xml"
+    assert raw.headers["Content-Security-Policy"].startswith("default-src 'none'")
+    assert raw.body.decode() == svg
+
+
+def test_viewer_refuses_missing_and_escaping_files() -> None:
+    missing = run(ui.skill_file(make_request(
+        "/skills/alpha/file/nope.txt", path_params={"name": "alpha", "path": "nope.txt"},
+    )))
+    assert missing.status_code == 404
+    assert "File not available" in missing.body.decode()
+
+    escape = run(ui.skill_file(make_request(
+        "/skills/alpha/file/../outside.txt",
+        path_params={"name": "alpha", "path": "../outside.txt"},
+    )))
+    assert escape.status_code == 404
+
+
+def test_viewer_handles_a_binary_file(tmp_path) -> None:
+    target = tmp_path / "skills" / "alpha" / "blob.bin"
+    target.write_bytes(b"\x00\xff\x10")
+    server.set_state(server.load_state(tmp_path, server.Source(origin="test")))
+    params = {"name": "alpha", "path": "blob.bin"}
+    body = run(ui.skill_file(make_request(
+        "/skills/alpha/file/blob.bin", path_params=params,
+    ))).body.decode()
+    assert "binary file" in body
+    raw = run(ui.skill_file(make_request(
+        "/skills/alpha/file/blob.bin", query="raw=1", path_params=params,
+    )))
+    assert raw.status_code == 200
+    assert raw.headers["content-type"] == "application/octet-stream"
+    assert raw.headers["content-disposition"].startswith("attachment;")
+
+
 # ------------------------------------------------------------------ identity
 
 
@@ -182,6 +274,7 @@ def test_routes_present_by_default() -> None:
         "/me/skills",
         "/me/private/new",
         "/me/private",
+        "/me/private/bulk-delete",
         "/me/private/{name}/edit",
         "/me/private/{name}/delete",
         "/me/private/{name}/delete",
@@ -189,6 +282,7 @@ def test_routes_present_by_default() -> None:
         "/me/token",
         "/me/keys/{key_id}/revoke",
         "/skills/{name}",
+        "/skills/{name}/file/{path:path}",
         "/skills/{name}/toggle",
         "/skills/{name}/raw",
     ]
@@ -246,6 +340,16 @@ def test_mint_shows_the_key_once_and_allows_more(tmp_path, monkeypatch) -> None:
     again = run(ui.me_token(make_request("/me/token", headers=headers)))
     assert again.status_code == 200
     assert len(prefs.keys("alice")) == 2
+
+
+def test_minted_token_page_has_a_copy_button(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    headers = _trusted(monkeypatch)
+    response = run(ui.me_token(make_request("/me/token", headers=headers)))
+    body = response.body.decode()
+    assert "id=copy-token" in body
+    assert "navigator.clipboard.writeText" in body
+    assert "id=token" in body
 
 
 def test_mint_with_an_expiry_date(tmp_path, monkeypatch) -> None:
@@ -407,6 +511,49 @@ def test_private_rejects_a_bad_name(tmp_path, monkeypatch) -> None:
     assert "lowercase letters" in body
 
 
+def test_me_private_list_offers_multiselect_delete(tmp_path, monkeypatch) -> None:
+    from skills_mcp import private
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "one", "First.", "body one")
+    private.create("alice", "two", "Second.", "body two")
+
+    body = run(ui.me_page(make_request("/me", headers=headers))).body.decode()
+    assert "id=all-private" in body
+    assert "name=names value='one'" in body
+    assert "name=names value='two'" in body
+    assert "Delete selected" in body
+
+
+def test_bulk_delete_requires_confirmation_and_deletes_selected(tmp_path, monkeypatch) -> None:
+    from skills_mcp import private, visibility
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "one", "First.", "body one")
+    private.create("alice", "two", "Second.", "body two")
+
+    ask = form_request("/me/private/bulk-delete", [("names", "one"), ("names", "two")], headers)
+    page = run(ui.private_bulk_delete(ask))
+    assert page.status_code == 200
+    text = page.body.decode()
+    assert "Delete 2 private skill(s)?" in text
+    assert "name=confirm" in text
+    assert [s.name for s in visibility.private_skills("alice")] == ["one", "two"]
+
+    confirm = form_request(
+        "/me/private/bulk-delete",
+        [("names", "one"), ("names", "two"), ("confirm", "1")],
+        headers,
+    )
+    response = run(ui.private_bulk_delete(confirm))
+    assert response.status_code == 303
+    assert visibility.private_skills("alice") == []
+
+
 def test_edit_and_delete_a_private_skill(tmp_path, monkeypatch) -> None:
     from skills_mcp import private, visibility
 
@@ -416,9 +563,10 @@ def test_edit_and_delete_a_private_skill(tmp_path, monkeypatch) -> None:
     private.save("alice", "note", "first", "body one", forbidden={"alpha", "beta"})
     private.invalidate("alice")
 
+    version = private.read("alice", "note")["version"]
     updated = form_request(
         "/me/private/note",
-        [("description", "second"), ("body", "body two")],
+        [("description", "second"), ("body", "body two"), ("version", version)],
         headers,
         path_params={"name": "note"},
     )
@@ -429,6 +577,58 @@ def test_edit_and_delete_a_private_skill(tmp_path, monkeypatch) -> None:
                           path_params={"name": "note"}, method="POST")
     assert run(ui.private_delete(delete)).status_code == 303
     assert "note" not in visibility.visible_names("alice")
+
+
+def test_private_edit_form_carries_the_version(tmp_path, monkeypatch) -> None:
+    from skills_mcp import private
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "note", "first", "body one")
+
+    response = run(ui.private_edit(
+        make_request("/me/private/note/edit", headers=headers, path_params={"name": "note"})
+    ))
+    assert response.status_code == 200
+    assert "name=version value='v1'" in response.body.decode()
+
+
+def test_a_stale_edit_is_refused_then_retried_on_top(tmp_path, monkeypatch) -> None:
+    """The version the editor opened with is what it sends back. If someone
+    saved in between, the draft is not applied until the human sees the
+    conflict and saves again (which appends v3, keeping v2)."""
+    from skills_mcp import private
+
+    monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("SKILLS_PRIVATE_DIR", str(tmp_path / "private"))
+    headers = _trusted(monkeypatch)
+    private.create("alice", "note", "first", "body one")
+    private.update("alice", "note", "second", "body two", expected_version="v1")
+
+    stale = form_request(
+        "/me/private/note",
+        [("description", "my draft"), ("body", "my body"), ("version", "v1")],
+        headers,
+        path_params={"name": "note"},
+    )
+    response = run(ui.private_update(stale))
+    assert response.status_code == 200
+    body = response.body.decode()
+    assert "changed since you opened the editor" in body
+    assert "name=version value='v2'" in body
+    assert private.read("alice", "note")["description"] == "second"  # draft not applied
+
+    retry = form_request(
+        "/me/private/note",
+        [("description", "my draft"), ("body", "my body"), ("version", "v2")],
+        headers,
+        path_params={"name": "note"},
+    )
+    assert run(ui.private_update(retry)).status_code == 303
+    current = private.read("alice", "note")
+    assert current["description"] == "my draft"
+    assert current["version"] == "v3"
 
 
 # ------------------------------------------------------------------ header / sync
@@ -528,10 +728,15 @@ def test_sync_failure_keeps_serving_and_says_so(tmp_path, monkeypatch) -> None:
 
 def test_how_to_connect_page_renders_the_steps(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("SKILLS_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv(
+        "MCP_INTERNAL_URL",
+        "http://skills-mcp-service.skills-mcp.svc.cluster.local:9101/mcp",
+    )
     headers = _trusted(monkeypatch)
     body = run(ui.how_to_connect(make_request("/how-to-connect", headers=headers))).body.decode()
     assert "How to connect" in body
     assert "Mint a key" in body and "gateway" in body.lower()
+    assert "http://skills-mcp-service.skills-mcp.svc.cluster.local:9101/mcp" in body
     assert "/mcp" in body
     assert "either or both" in body            # (a) gateway or (b) direct
     assert "Verify" not in body                # the curl step was removed
@@ -592,6 +797,15 @@ def test_light_palette_and_prepaint_script_exist() -> None:
     body = run(ui.skill_detail(make_request("/skills/alpha", path_params={"name": "alpha"}))).body.decode()
     assert "[data-theme=light]" in body
     assert "localStorage.getItem('ui.theme')" in body
+
+
+def test_hpe_brand_mark_wordmark_and_theme_states() -> None:
+    body = run(ui.skill_detail(make_request("/skills/alpha", path_params={"name": "alpha"}))).body.decode()
+    assert "data-theme=auto" in body
+    assert "class=brand" in body and "brand-hpe" in body
+    assert "--hpe:#01a982" in body and "--hpe:#2ed3a8" in body
+    assert "classList.toggle('on'" in body
+    assert "applyTheme" in body
 
 
 def test_github_label_links_to_the_repo_folder(monkeypatch) -> None:

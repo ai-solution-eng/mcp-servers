@@ -1,5 +1,6 @@
 # skills-mcp: serves the team's markdown skills over MCP 2.0.
-# Three tools only: list_skills / get_skill / get_skill_file.
+# Tools: list_skills / get_skill / get_skill_file (read) +
+# create_private_skill / update_private_skill (private-skill writes).
 
 deployment:
   name: skills-mcp
@@ -13,7 +14,7 @@ deployment:
 
 image:
   repository: ghcr.io/ai-solution-eng/skills-mcp
-  tag: v0.5.5
+  tag: v0.7.4
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []   # only if the GHCR package stays PRIVATE
@@ -62,10 +63,15 @@ skills:
 state:
   dir: /data/state
   privateDir: /data/private
-  # "true" = believe X-Forwarded-User from the SSO proxy. Requires a
-  # NetworkPolicy limiting ingress to that proxy — never expose the pod directly.
-  trustProxyIdentity: "false"
+  # "true" = believe X-Forwarded-User from the SSO proxy. Default for the
+  # PCAI install (the browser UI sits behind oauth2-proxy). Safe only when the
+  # pod is not directly reachable: enable networkPolicy with the cluster's
+  # probe CIDRs to enforce that.
+  trustProxyIdentity: "true"
 
+# The chart-created claim carries helm.sh/resource-policy: keep and is looked
+# up by name on install, so uninstalling/reinstalling the app reuses the same
+# PVC. Deleting the namespace (or the PVC itself) still deletes private skills.
 persistence:
   enabled: true
   size: 1Gi
@@ -122,12 +128,12 @@ proxy: {}
 # ---------------------------------------------------------------------------
 # A CUSTOM AuthorizationPolicy on the ingress gateway makes oauth2-proxy
 # authenticate the request before it reaches this app, then inject the identity
-# headers. Safe ONLY together with networkPolicy.enabled (otherwise an
-# in-cluster caller can bypass the edge and forge the header).
+# headers. Defaults are set for the PCAI install; the pod still trusts those
+# headers (state.trustProxyIdentity), so enable networkPolicy for the hard lock.
 ezua:
-  enabled: false
+  enabled: true
   authorizationPolicy:
-    enabled: false
+    enabled: true
     namespace: istio-system
     providerName: oauth2-proxy        # the ext_authz provider in Istio's MeshConfig
     gatewayLabels:

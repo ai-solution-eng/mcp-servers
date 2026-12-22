@@ -51,18 +51,34 @@ def skill_id(skill: Skill, identity: str | None = None) -> str:
 
 
 def resolve(
-    key: str, identity: str | None, *, include_hidden: bool = False
+    key: str, identity: str | None, *, include_hidden: bool = False, tier: str | None = None
 ) -> tuple[str, list[Skill]]:
-    """Look a skill up by id OR by name.
+    """Look a skill up by (tier, name), by name, or by internal id.
 
     Returns ("one", [skill]) | ("ambiguous", [skill, ...]) | ("none", []).
 
     A name can legitimately match two skills — a global one and the caller's
     private one. That is NOT an error: the caller gets both and picks by
-    description (the same way it picks from list_skills), then fetches by id.
+    description (the same way it picks from list_skills). MCP callers then pass
+    the chosen `tier` ("team" or "private"); ids remain for the UI's links.
     """
     wanted = (key or "").strip()
     visible = all_skills(identity) if include_hidden else visible_skills(identity)
+
+    if tier is not None:
+        if tier not in ("team", "private"):
+            return "none", []
+        matches = [
+            s
+            for s in visible
+            if s.name == wanted
+            and (s.source_path == "private") == (tier == "private")
+        ]
+        if len(matches) == 1:
+            return "one", matches
+        if len(matches) > 1:
+            return "ambiguous", matches
+        return "none", []
 
     if wanted.startswith("private:"):
         parts = wanted.split(":", 2)
